@@ -640,6 +640,7 @@ pub(crate) async fn dispatch_udp(
         reply_tx.clone(),
         reply_readers.clone(),
         Arc::clone(inner),
+        inbound.is_some(),
     );
 }
 
@@ -651,9 +652,10 @@ fn spawn_udp_reply_reader(
     reply_tx: mpsc::Sender<UdpMsg>,
     reply_readers: ReplyReaders,
     tunnel_inner: Arc<meow_tunnel::tunnel::TunnelInner>,
+    bridged: bool,
 ) {
     tokio::spawn(async move {
-        let relay = relay_udp_replies(&session, app_src, app_dst, &reply_tx);
+        let relay = relay_udp_replies(&session, app_src, app_dst, &reply_tx, bridged);
         tokio::pin!(relay);
         // The read is polled in place rather than raced against a timeout:
         // cancelling a read mid-datagram would desync a stream-framed
@@ -698,12 +700,18 @@ async fn relay_udp_replies(
     app_src: SocketAddr,
     app_dst: SocketAddr,
     reply_tx: &mpsc::Sender<UdpMsg>,
+    bridged: bool,
 ) {
-    let mut buf = vec![0u8; 65535];
-    while let Ok((n, _from)) = session.conn.read_packet(&mut buf).await {
+    let headroom = if bridged {
+        crate::flowmeta::MAX_HEADER
+    } else {
+        0
+    };
+    let mut buf = vec![0u8; headroom + 65535];
+    while let Ok((n, _from)) = session.conn.read_packet(&mut buf[headroom..]).await {
         // Replies are activity too: refresh the NAT sweeper's idle clock.
         session.touch();
-        let msg: UdpMsg = (buf[..n].to_vec(), app_dst, app_src);
+        let msg: UdpMsg = (buf[..headroom + n].to_vec(), app_dst, app_src);
         if reply_tx.try_send(msg).is_err() {
             break;
         }

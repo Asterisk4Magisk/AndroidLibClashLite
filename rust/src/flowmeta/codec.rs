@@ -64,17 +64,22 @@ pub(super) fn parse(b: &[u8], token: &str, udp: bool) -> Result<(Header, usize)>
     ))
 }
 
-pub(super) fn encode_into(h: Header, token: &str, b: &mut Vec<u8>) -> Result<()> {
+pub(super) fn encode_into(h: Header, token: &str, headroom: &mut [u8]) -> Result<usize> {
     if token.len() != 32 || h.source.is_ipv4() != h.destination.is_ipv4() {
         bail!("invalid flow credential or address family");
     }
     let width = if h.source.is_ipv4() { 4 } else { 16 };
     let n = width * 2 + 4;
-    b.clear();
-    b.resize(16 + n + 40, 0);
+    let len = 16 + n + 40;
+    if headroom.len() < len {
+        bail!("insufficient flow header space");
+    }
+    let offset = headroom.len() - len;
+    let b = &mut headroom[offset..];
     b[..12].copy_from_slice(SIGNATURE);
     b[12] = 0x21;
     b[13] = (if width == 4 { 0x10 } else { 0x20 }) | if h.udp { 2 } else { 1 };
+    b[14] = 0;
     b[15] = (n + 40) as u8;
     for (index, addr) in [h.source, h.destination].iter().enumerate() {
         let target = &mut b[16 + index * width..16 + (index + 1) * width];
@@ -89,7 +94,7 @@ pub(super) fn encode_into(h: Header, token: &str, b: &mut Vec<u8>) -> Result<()>
     t[..4].copy_from_slice(&[0xe0, 0, 37, 1]);
     t[4..36].copy_from_slice(token.as_bytes());
     t[36..40].copy_from_slice(&h.uid.unwrap_or(u32::MAX).to_be_bytes());
-    Ok(())
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -105,13 +110,18 @@ mod tests {
             uid: Some(1012345),
         };
         let token = "0123456789abcdef0123456789abcdef";
-        let mut b = Vec::new();
-        encode_into(h, token, &mut b).unwrap();
-        assert_eq!(parse(&b, token, true).unwrap(), (h, 68));
-        assert_eq!(b.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-            "0d0a0d0a000d0a515549540a21120034ac130001c612000988b801bbe00025013031323334353637383961626364656630313233343536373839616263646566000f7279");
-        assert!(parse(&b, "ffffffffffffffffffffffffffffffff", true).is_err());
-        assert!(parse(&b, token, false).is_err());
+        let mut storage = [0xff; super::super::MAX_HEADER];
+        let n = encode_into(h, token, &mut storage).unwrap();
+        let b = &storage[storage.len() - n..];
+        assert_eq!(parse(b, token, true).unwrap(), (h, 68));
+        assert_eq!(
+            b.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            "0d0a0d0a000d0a515549540a21120034ac130001c612000988b801bbe00025013031323334353637383961626364656630313233343536373839616263646566000f7279"
+        );
+        assert!(parse(b, "ffffffffffffffffffffffffffffffff", true).is_err());
+        assert!(parse(b, token, false).is_err());
         for n in 0..b.len() {
             assert!(parse(&b[..n], token, true).is_err());
         }
@@ -120,7 +130,10 @@ mod tests {
             destination: "[fdfe:dcba::1]:35000".parse().unwrap(),
             ..h
         };
-        encode_into(ipv6, token, &mut b).unwrap();
-        assert_eq!(parse(&b, token, true).unwrap(), (ipv6, 92));
+        let n = encode_into(ipv6, token, &mut storage).unwrap();
+        assert_eq!(
+            parse(&storage[storage.len() - n..], token, true).unwrap(),
+            (ipv6, 92)
+        );
     }
 }

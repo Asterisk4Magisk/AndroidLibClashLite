@@ -17,6 +17,8 @@ use tokio::{
     sync::mpsc,
 };
 
+pub(crate) const MAX_HEADER: usize = 92;
+
 pub fn tokens(bytes: &[u8]) -> Result<HashMap<String, String>> {
     let value = crate::profile::decode(bytes)?;
     let mut result = HashMap::new();
@@ -56,7 +58,7 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
             let token = tcp_token.clone();
             tokio::spawn(async move {
                 let read = async {
-                    let mut b = [0u8; 92];
+                    let mut b = [0u8; MAX_HEADER];
                     stream.read_exact(&mut b[..16]).await?;
                     let n = u16::from_be_bytes([b[14], b[15]]) as usize;
                     if n != 52 && n != 76 {
@@ -146,9 +148,6 @@ async fn serve_udp(
     let readers: crate::tun2socks::ReplyReaders = Default::default();
     let idle = tokio::time::sleep(Duration::from_secs(60));
     tokio::pin!(idle);
-    // Reuse the reply envelope instead of allocating a header and growing it
-    // for every datagram. The receive queue owns its single payload copy.
-    let mut response = Vec::new();
     loop {
         tokio::select! {
             packet = packets.recv() => {
@@ -167,7 +166,7 @@ async fn serve_udp(
                 .await;
             }
             reply = received.recv() => {
-                let Some((payload, source, destination)) = reply else {
+                let Some((mut packet, source, destination)) = reply else {
                     break
                 };
                 let reply = Header {
@@ -176,9 +175,8 @@ async fn serve_udp(
                     udp: true,
                     uid: header.uid
                 };
-                if encode_into(reply, &token, &mut response).is_ok() {
-                    response.extend_from_slice(&payload);
-                    let _ = udp.send_to(&response, peer).await;
+                if let Ok(n) = encode_into(reply, &token, &mut packet[..MAX_HEADER]) {
+                    let _ = udp.send_to(&packet[MAX_HEADER - n..], peer).await;
                 }
             }
             _ = &mut idle => break,

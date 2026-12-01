@@ -35,7 +35,7 @@ func HandleFlow(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions 
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	_, metadata := inbound.NewSocket(socks5.ParseAddr(h.Destination.String()), conn, C.SOCKS5, additions...)
+	_, metadata := inbound.NewSocket(socks5.AddrFromStdAddrPort(h.Destination), conn, C.SOCKS5, additions...)
 	metadata.SrcIP, metadata.SrcPort = h.Source.Addr(), h.Source.Port()
 	metadata.RawSrcAddr = flowmeta.OwnerAddr{Addr: h.Addr(true), UID: h.UID}
 	metadata.RawDstAddr = h.Addr(false)
@@ -85,5 +85,5 @@ func handleFlowUDP(pc net.PacketConn, tunnel C.Tunnel, b []byte, put func(), rem
 		return
 	}
 	p := &flowPacket{packet: &packet{pc: pc, rAddr: remote, payload: b[n:], put: put}, header: h, token: token}
-	tunnel.HandleUDPPacket(inbound.NewPacket(socks5.ParseAddr(h.Destination.String()), p, C.SOCKS5, additions...))
+	tunnel.HandleUDPPacket(inbound.NewPacket(socks5.AddrFromStdAddrPort(h.Destination), p, C.SOCKS5, additions...))
 }
