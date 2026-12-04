@@ -1,0 +1,461 @@
+diff --git a/crates/meow-proxy/src/direct.rs b/crates/meow-proxy/src/direct.rs
+--- a/crates/meow-proxy/src/direct.rs
++++ b/crates/meow-proxy/src/direct.rs
+@@ -1,3 +1,6 @@
++mod bridge_udp;
++pub use bridge_udp::BridgeUdpPool;
++
+ use async_trait::async_trait;
+ use meow_common::{
+     AdapterType, MeowError, Metadata, PollPacketConn, ProxyAdapter, ProxyConn, ProxyHealth,
+@@ -510,6 +513,12 @@
+             .dst_ip
+             .or_else(|| meow_common::metadata_ip_literal(&metadata.host))
+             .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
++        if metadata.conn_type != meow_common::ConnType::Inner && !Self::is_named(metadata) {
++            let remote = SocketAddr::new(peer, metadata.dst_port);
++            if let Some(conn) = bridge_udp::dial(self as *const Self as usize, remote).await {
++                return conn.map_err(MeowError::Io);
++            }
++        }
+         let socket = meow_common::bind_udp_for_peer(peer)
+             .await
+             .map_err(MeowError::Io)?;
+diff --git a/crates/meow-proxy/src/direct/bridge_udp.rs b/crates/meow-proxy/src/direct/bridge_udp.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/meow-proxy/src/direct/bridge_udp.rs
+@@ -0,0 +1,268 @@
++// Copyright 2026, Asterisk4Magisk contributors
++// SPDX-License-Identifier: LGPL-3.0
++
++use bytes::BytesMut;
++use meow_common::{canonical_socket_addr, ProxyPacketConn, Result};
++use parking_lot::Mutex;
++use std::collections::HashMap;
++use std::future::Future;
++use std::io;
++use std::net::SocketAddr;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, OnceLock, Weak};
++use tokio::net::UdpSocket;
++use tokio::sync::{mpsc, Notify};
++use tokio::task::AbortHandle;
++
++#[derive(Clone)]
++pub struct BridgeUdpPool {
++    sockets: Arc<Mutex<HashMap<SocketKey, Weak<SharedSocket>>>>,
++    headroom: usize,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct Client {
++    relay: SocketAddr,
++    source: SocketAddr,
++    uid: Option<u32>,
++}
++
++struct Scope {
++    pool: BridgeUdpPool,
++    client: Client,
++    destination: SocketAddr,
++}
++
++tokio::task_local! {
++    static BRIDGE_UDP: Scope;
++}
++
++impl BridgeUdpPool {
++    pub fn new(headroom: usize) -> Self {
++        Self {
++            sockets: Arc::new(Mutex::new(HashMap::new())),
++            headroom,
++        }
++    }
++
++    pub fn scope<F: Future>(
++        self,
++        relay: SocketAddr,
++        source: SocketAddr,
++        destination: SocketAddr,
++        uid: Option<u32>,
++        future: F,
++    ) -> impl Future<Output = F::Output> {
++        BRIDGE_UDP.scope(
++            Scope {
++                pool: self,
++                client: Client { relay, source, uid },
++                destination: canonical_socket_addr(destination),
++            },
++            future,
++        )
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct SocketKey {
++    client: Client,
++    outbound: usize,
++    ipv6: bool,
++    loopback: bool,
++}
++
++type Datagram = (BytesMut, SocketAddr);
++
++struct SharedSocket {
++    socket: Arc<UdpSocket>,
++    headroom: usize,
++    peers: Mutex<HashMap<SocketAddr, mpsc::Sender<Datagram>>>,
++    reader: OnceLock<AbortHandle>,
++    closed: AtomicBool,
++}
++
++impl Drop for SharedSocket {
++    fn drop(&mut self) {
++        if let Some(reader) = self.reader.get() {
++            reader.abort();
++        }
++    }
++}
++
++pub(super) async fn dial(
++    outbound: usize,
++    peer: SocketAddr,
++) -> Option<io::Result<Box<dyn ProxyPacketConn>>> {
++    let peer = canonical_socket_addr(peer);
++    let (pool, client) = BRIDGE_UDP
++        .try_with(|scope| (scope.destination == peer).then(|| (scope.pool.clone(), scope.client)))
++        .ok()??;
++    let key = SocketKey {
++        client,
++        outbound,
++        ipv6: peer.is_ipv6(),
++        loopback: peer.ip().is_loopback(),
++    };
++    let existing = pool.sockets.lock().get(&key).and_then(Weak::upgrade);
++    let group = match existing {
++        Some(group) if !group.closed.load(Ordering::Acquire) => group,
++        _ => {
++            let socket = match meow_common::bind_udp_for_peer(peer.ip()).await {
++                Ok(socket) => Arc::new(socket),
++                Err(err) => return Some(Err(err)),
++            };
++            meow_common::enlarge_udp_recv_buffer(&socket);
++            let mut groups = pool.sockets.lock();
++            groups.retain(|_, group| group.strong_count() != 0);
++            if let Some(group) = groups
++                .get(&key)
++                .and_then(Weak::upgrade)
++                .filter(|group| !group.closed.load(Ordering::Acquire))
++            {
++                group
++            } else {
++                let group = Arc::new(SharedSocket {
++                    socket: socket.clone(),
++                    headroom: pool.headroom,
++                    peers: Mutex::new(HashMap::new()),
++                    reader: OnceLock::new(),
++                    closed: AtomicBool::new(false),
++                });
++                let reader = tokio::spawn(read_socket(socket, Arc::downgrade(&group), key.ipv6));
++                let _ = group.reader.set(reader.abort_handle());
++                groups.insert(key, Arc::downgrade(&group));
++                group
++            }
++        }
++    };
++    let mut peers = group.peers.lock();
++    if group.closed.load(Ordering::Acquire) || peers.contains_key(&peer) {
++        return None;
++    }
++    let (send, recv) = mpsc::channel(64);
++    peers.insert(peer, send);
++    drop(peers);
++    Some(Ok(Box::new(Lease {
++        group,
++        peer,
++        recv: tokio::sync::Mutex::new(recv),
++        closed: AtomicBool::new(false),
++        notify: Notify::new(),
++    })))
++}
++
++async fn read_socket(socket: Arc<UdpSocket>, group: Weak<SharedSocket>, ipv6: bool) {
++    let mut packet = vec![0; 65535];
++    let mut payloads = BytesMut::new();
++    while let Ok((n, from)) = socket.recv_from(&mut packet).await {
++        let from = canonical_socket_addr(from);
++        if from.is_ipv6() != ipv6 {
++            continue;
++        }
++        let Some(group) = group.upgrade() else { return };
++        let peers = group.peers.lock();
++        let slot = match peers.get(&from) {
++            Some(sender) => sender.try_reserve().ok(),
++            None => peers.values().find_map(|sender| sender.try_reserve().ok()),
++        };
++        if let Some(slot) = slot {
++            payloads.resize(group.headroom, 0);
++            payloads.extend_from_slice(&packet[..n]);
++            slot.send((payloads.split(), from));
++        }
++    }
++    if let Some(group) = group.upgrade() {
++        group.closed.store(true, Ordering::Release);
++        group.peers.lock().clear();
++    }
++}
++
++struct Lease {
++    group: Arc<SharedSocket>,
++    peer: SocketAddr,
++    recv: tokio::sync::Mutex<mpsc::Receiver<Datagram>>,
++    closed: AtomicBool,
++    notify: Notify,
++}
++
++impl Lease {
++    fn release(&self) {
++        if !self.closed.swap(true, Ordering::AcqRel) {
++            let mut peers = self.group.peers.lock();
++            peers.remove(&self.peer);
++            if peers.is_empty() {
++                // The reply task may still hold this lease after a network flush.
++                self.group.closed.store(true, Ordering::Release);
++            }
++            drop(peers);
++            self.notify.notify_one();
++        }
++    }
++}
++
++impl Drop for Lease {
++    fn drop(&mut self) {
++        self.release();
++    }
++}
++
++impl Lease {
++    async fn receive(&self) -> Result<Datagram> {
++        let mut recv = self.recv.lock().await;
++        if self.closed.load(Ordering::Acquire) {
++            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
++        }
++        let reply = tokio::select! {
++            packet = recv.recv() => packet,
++            _ = self.notify.notified() => None,
++        };
++        Ok(reply.ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?)
++    }
++}
++
++#[async_trait::async_trait]
++impl ProxyPacketConn for Lease {
++    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
++        let (packet, peer) = self.receive().await?;
++        let payload = &packet[self.group.headroom..];
++        let len = buf.len().min(payload.len());
++        buf[..len].copy_from_slice(&payload[..len]);
++        Ok((len, peer))
++    }
++
++    fn supports_packet_with_headroom(&self, headroom: usize) -> bool {
++        headroom == self.group.headroom
++    }
++
++    async fn read_packet_with_headroom(
++        &self,
++        max_payload: usize,
++        headroom: usize,
++    ) -> Result<(BytesMut, SocketAddr)> {
++        if !self.supports_packet_with_headroom(headroom) {
++            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
++        }
++        let (mut packet, peer) = self.receive().await?;
++        packet.truncate(headroom + max_payload);
++        Ok((packet, peer))
++    }
++
++    async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
++        if self.closed.load(Ordering::Acquire) {
++            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
++        }
++        Ok(self
++            .group
++            .socket
++            .send_to(buf, canonical_socket_addr(*addr))
++            .await?)
++    }
++    fn local_addr(&self) -> Result<SocketAddr> {
++        Ok(self.group.socket.local_addr()?)
++    }
++    fn close(&self) -> Result<()> {
++        self.release();
++        Ok(())
++    }
++}
+diff --git a/crates/meow-tunnel/src/udp.rs b/crates/meow-tunnel/src/udp.rs
+--- a/crates/meow-tunnel/src/udp.rs
++++ b/crates/meow-tunnel/src/udp.rs
+@@ -25,6 +25,7 @@
+ pub struct UdpSession {
+     pub conn: Box<dyn ProxyPacketConn>,
+     pub proxy_name: Arc<str>,
++    bridge_owned: bool,
+     /// Monotonic millis since process start. Bumped on every fast-path forward
+     /// so idle sessions can be evicted by [`spawn_nat_sweeper`].
+     last_activity_ms: AtomicU,
+@@ -35,8 +36,25 @@
+         Self {
+             conn,
+             proxy_name,
++            bridge_owned: false,
+             last_activity_ms: AtomicU::new(monotonic_ms() as meow_common::atomic::Uint),
+         }
++    }
++
++    // The reply task can retain this session after eviction. Release its
++    // bridge lease before another dial can observe a vacant NAT entry.
++    fn close_bridge(&self) {
++        if self.bridge_owned {
++            let _ = self.conn.close();
++        }
++    }
++
++    pub fn retire_if_current(self: &Arc<Self>, expected: &Arc<Self>) -> bool {
++        if !Arc::ptr_eq(self, expected) {
++            return false;
++        }
++        self.close_bridge();
++        true
+     }
+ 
+     /// Mark the session active as of now. Called on every outbound fast-path
+@@ -98,6 +116,24 @@
+         let (n, from) = self.conn.read_packet(buf).await?;
+         self.stats.record_download(&self.counters, n as Int);
+         Ok((n, from))
++    }
++
++    fn supports_packet_with_headroom(&self, headroom: usize) -> bool {
++        self.conn.supports_packet_with_headroom(headroom)
++    }
++
++    async fn read_packet_with_headroom(
++        &self,
++        max_payload: usize,
++        headroom: usize,
++    ) -> meow_common::Result<(bytes::BytesMut, SocketAddr)> {
++        let (packet, from) = self
++            .conn
++            .read_packet_with_headroom(max_payload, headroom)
++            .await?;
++        self.stats
++            .record_download(&self.counters, (packet.len() - headroom) as Int);
++        Ok((packet, from))
+     }
+ 
+     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meow_common::Result<usize> {
+@@ -257,7 +293,13 @@
+     if before == 0 {
+         return 0;
+     }
+-    table.retain(|_key, session| session.idle_for() < idle);
++    table.retain(|_, session| {
++        if session.idle_for() < idle {
++            return true;
++        }
++        session.close_bridge();
++        false
++    });
+     // A concurrent `handle_udp` insert can land between the `before`
+     // snapshot and the post-retain `len()`, so saturating-sub is load
+     // bearing — plain subtraction would panic in dev builds and kill the
+@@ -301,10 +343,16 @@
+ /// Handle a UDP packet: look up or create a NAT session.
+-pub async fn handle_udp(
++pub async fn handle_udp(tunnel: &TunnelInner, data: &[u8], src: SocketAddr, metadata: Metadata) {
++    handle_udp_with_nat_source(tunnel, data, src, None, metadata).await;
++}
++
++pub async fn handle_udp_with_nat_source(
+     tunnel: &TunnelInner,
+     data: &[u8],
+     src: SocketAddr,
++    bridge_source: Option<SocketAddr>,
+     mut metadata: Metadata,
+ ) {
++    let nat_source = bridge_source.unwrap_or(src);
+     // Fake-IP → host rewrite (no-op outside fake-IP mode aside from a
+     // snooping-cache hostname fill-in). An unmapped fake-IP destination
+     // is dropped — dialing it loops back into a fake-IP-routed inbound
+@@ -326,7 +374,7 @@
+     if let Some(dst_ip) = metadata.dst_ip {
+         if forward_nat_hit(
+             tunnel,
+-            (src, SocketAddr::new(dst_ip, metadata.dst_port)),
++            (nat_source, SocketAddr::new(dst_ip, metadata.dst_port)),
+             data,
+         )
+         .await
+@@ -361,7 +409,7 @@
+         return;
+     };
+     let dst_addr = SocketAddr::new(dst_ip, metadata.dst_port);
+-    let key = (src, dst_addr);
++    let key = (nat_source, dst_addr);
+ 
+     // Fast path: existing session — forward and return.
+     if forward_nat_hit(tunnel, key, data).await {
+@@ -411,7 +459,9 @@
+             let _ = conn.close();
+         }
+         Ok(conn) => {
+-            let session = Arc::new(UdpSession::new(conn, Arc::from(proxy.name())));
++            let mut session = UdpSession::new(conn, Arc::from(proxy.name()));
++            session.bridge_owned = bridge_source.is_some();
++            let session = Arc::new(session);
+             // Claim the key atomically before the first write. The dial above
+             // is a long await with the key unclaimed, so two concurrent
+             // handle_udp calls for the same brand-new (src, dst) can both
+@@ -448,7 +498,7 @@
+                 warn!("UDP initial write error for {} -> {}: {}", src, dst_addr, e);
+                 tunnel
+                     .nat_table
+-                    .remove_if(&key, |_, s| Arc::ptr_eq(s, &winner));
++                    .remove_if(&key, |_, s| s.retire_if_current(&winner));
+             }
+         }
+         Err(e) => {
+@@ -492,7 +542,7 @@
+         // force the next packet to redial (issue #432).
+         tunnel
+             .nat_table
+-            .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
++            .remove_if(&key, |_, s| s.retire_if_current(&session));
+     } else {
+         session.touch();
+     }
+diff --git a/crates/meow-common/src/conn.rs b/crates/meow-common/src/conn.rs
+--- a/crates/meow-common/src/conn.rs
++++ b/crates/meow-common/src/conn.rs
+@@ -102,6 +102,19 @@
+     /// filtering on the source must skip the check for unspecified
+     /// addresses or they would wedge bound conns.
+     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)>;
++
++    /// Whether a datagram can be read with inline headroom without a scratch buffer.
++    fn supports_packet_with_headroom(&self, _headroom: usize) -> bool {
++        false
++    }
++
++    async fn read_packet_with_headroom(
++        &self,
++        _max_payload: usize,
++        _headroom: usize,
++    ) -> Result<(BytesMut, SocketAddr)> {
++        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
++    }
+     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize>;
+     fn local_addr(&self) -> Result<SocketAddr>;
+     fn close(&self) -> Result<()>;

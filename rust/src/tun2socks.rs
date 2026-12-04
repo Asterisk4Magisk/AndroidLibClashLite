@@ -14,6 +14,7 @@
 use crate::engine;
 use crate::logging;
 use crate::platform as owner;
+use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use meow_common::{ConnType, Metadata, Network, ProxyConn};
 use meow_dns::{events::QueryUid, DnsServer};
@@ -37,7 +38,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::warn;
 
-pub(crate) type UdpMsg = (Vec<u8>, SocketAddr, SocketAddr);
+pub(crate) type UdpMsg = (BytesMut, SocketAddr, SocketAddr);
 type AnyIpPktFrame = Vec<u8>;
 type FlowTasks = Arc<Mutex<Vec<JoinHandle<()>>>>;
 type NatKey = (SocketAddr, SocketAddr);
@@ -270,11 +271,11 @@ async fn run_tun2socks(
                                         if let Ok(response) = DnsServer::handle_query_with_deadline(
                                             &payload, &tunnel.resolver(), uid, deadline,
                                         ).await {
-                                            let _ = reply_tx.send((response, dst, src)).await;
+                                            let _ = reply_tx.send((Bytes::from(response).into(), dst, src)).await;
                                         }
                                     }
                                 } else {
-                                    dispatch_udp(&payload, src, dst, &reply_tx, &readers, None, None).await;
+                                    dispatch_udp(&payload, src, dst, &reply_tx, &readers, None).await;
                                 }
                             });
                             track_flow_task(&flow_tasks_lwip, handle);
@@ -553,15 +554,22 @@ impl ProxyConn for NetstackConn {}
 // UDP dispatch
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+pub(crate) struct BridgeUdpInput {
+    pub listener: SocketAddr,
+    pub uid: Option<u32>,
+    pub nat_source: SocketAddr,
+}
+
 pub(crate) async fn dispatch_udp(
     payload: &[u8],
     src: SocketAddr,
     dst: SocketAddr,
     reply_tx: &mpsc::Sender<UdpMsg>,
     reply_readers: &ReplyReaders,
-    supplied_uid: Option<u32>,
-    inbound: Option<SocketAddr>,
+    bridge: Option<(BridgeUdpInput, &mut tokio::task::JoinSet<()>)>,
 ) {
+    let (bridge, tasks) = bridge.unzip();
     let Some(tunnel) = engine::tunnel() else {
         return;
     };
@@ -570,17 +578,19 @@ pub(crate) async fn dispatch_udp(
     let mut metadata = Metadata {
         process_info_complete: true,
         network: Network::Udp,
-        conn_type: if inbound.is_some() {
+        conn_type: if bridge.is_some() {
             ConnType::Tun
         } else {
             ConnType::Inner
         },
-        in_name: if inbound.is_some() {
+        in_name: if bridge.is_some() {
             "asterisk-bridge".into()
         } else {
             Default::default()
         },
-        in_port: inbound.map(|address| address.port()).unwrap_or_default(),
+        in_port: bridge
+            .map(|input| input.listener.port())
+            .unwrap_or_default(),
         src_ip: Some(src.ip()),
         src_port: src.port(),
         dst_ip: Some(dst.ip()),
@@ -605,18 +615,29 @@ pub(crate) async fn dispatch_udp(
     let Some(resolved_ip) = metadata.dst_ip else {
         return;
     };
-    let key = (src, SocketAddr::new(resolved_ip, metadata.dst_port));
+    let bridge_source = bridge.map(|input| input.nat_source);
+    let key = (
+        bridge_source.unwrap_or(src),
+        SocketAddr::new(resolved_ip, metadata.dst_port),
+    );
 
     // Rules run once per flow, on the packet that opens its session; the
     // packets after it skip the owner lookup's binder round trip.
     if !inner.nat_table.contains_key(&key) && owner::needs_owner(inner) {
         apply_owner(
             &mut metadata,
-            owner::lookup_bridge(owner::IPPROTO_UDP, src, dst, supplied_uid).await,
+            owner::lookup_bridge(
+                owner::IPPROTO_UDP,
+                src,
+                dst,
+                bridge.and_then(|input| input.uid),
+            )
+            .await,
         );
     }
 
-    meow_tunnel::udp::handle_udp(inner, payload, src, metadata).await;
+    meow_tunnel::udp::handle_udp_with_nat_source(inner, payload, src, bridge_source, metadata)
+        .await;
 
     let Some(session) = inner.nat_table.get(&key).map(|r| Arc::clone(r.value())) else {
         return;
@@ -632,7 +653,7 @@ pub(crate) async fn dispatch_udp(
         readers.insert(key, Arc::clone(&session));
     }
 
-    spawn_udp_reply_reader(
+    let reader = udp_reply_reader(
         key,
         session,
         src,
@@ -640,11 +661,17 @@ pub(crate) async fn dispatch_udp(
         reply_tx.clone(),
         reply_readers.clone(),
         Arc::clone(inner),
-        inbound.is_some(),
+        bridge.is_some(),
     );
+    if let Some(tasks) = tasks {
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(reader);
+    } else {
+        tokio::spawn(reader);
+    }
 }
 
-fn spawn_udp_reply_reader(
+async fn udp_reply_reader(
     key: NatKey,
     session: Arc<UdpSession>,
     app_src: SocketAddr,
@@ -654,43 +681,42 @@ fn spawn_udp_reply_reader(
     tunnel_inner: Arc<meow_tunnel::tunnel::TunnelInner>,
     bridged: bool,
 ) {
-    tokio::spawn(async move {
-        let relay = relay_udp_replies(&session, app_src, app_dst, &reply_tx, bridged);
-        tokio::pin!(relay);
-        // The read is polled in place rather than raced against a timeout:
-        // cancelling a read mid-datagram would desync a stream-framed
-        // (Trojan, VLESS, …) packet conn.
-        let mut check = tokio::time::interval(UDP_REPLY_CHECK_INTERVAL);
-        check.tick().await;
-        loop {
-            tokio::select! {
-                () = &mut relay => break,
-                _ = check.tick() => {
-                    // Stop once the session left the NAT table (swept, failed
-                    // a write, flushed) or went idle both ways.
-                    let live = tunnel_inner
-                        .nat_table
-                        .get(&key)
-                        .is_some_and(|s| Arc::ptr_eq(s.value(), &session));
-                    if !live || session.idle_for() >= meow_tunnel::udp::DEFAULT_UDP_IDLE {
-                        break;
-                    }
+    let relay = relay_udp_replies(&session, app_src, app_dst, key.1, &reply_tx, bridged);
+    tokio::pin!(relay);
+    // The read is polled in place rather than raced against a timeout:
+    // cancelling a read mid-datagram would desync a stream-framed
+    // (Trojan, VLESS, …) packet conn.
+    let mut check = tokio::time::interval(UDP_REPLY_CHECK_INTERVAL);
+    check.tick().await;
+    loop {
+        tokio::select! {
+            () = &mut relay => break,
+            _ = reply_tx.closed(), if bridged => break,
+            _ = check.tick() => {
+                // Stop once the session left the NAT table (swept, failed
+                // a write, flushed) or went idle both ways.
+                let live = tunnel_inner
+                    .nat_table
+                    .get(&key)
+                    .is_some_and(|s| Arc::ptr_eq(s.value(), &session));
+                if !live || session.idle_for() >= meow_tunnel::udp::DEFAULT_UDP_IDLE {
+                    break;
                 }
             }
         }
-        // Compare-and-remove: a newer session under the same key keeps its
-        // NAT entry and its own reader.
-        tunnel_inner
-            .nat_table
-            .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
-        let mut readers = reply_readers.lock();
-        if readers
-            .get(&key)
-            .is_some_and(|served| Arc::ptr_eq(served, &session))
-        {
-            readers.remove(&key);
-        }
-    });
+    }
+    // Compare-and-remove: a newer session under the same key keeps its
+    // NAT entry and its own reader.
+    tunnel_inner
+        .nat_table
+        .remove_if(&key, |_, s| s.retire_if_current(&session));
+    let mut readers = reply_readers.lock();
+    if readers
+        .get(&key)
+        .is_some_and(|served| Arc::ptr_eq(served, &session))
+    {
+        readers.remove(&key);
+    }
 }
 
 // Keep a single in-place read for stream-framed adapters. A full-size buffer
@@ -699,6 +725,7 @@ async fn relay_udp_replies(
     session: &UdpSession,
     app_src: SocketAddr,
     app_dst: SocketAddr,
+    resolved_dst: SocketAddr,
     reply_tx: &mpsc::Sender<UdpMsg>,
     bridged: bool,
 ) {
@@ -707,13 +734,47 @@ async fn relay_udp_replies(
     } else {
         0
     };
-    let mut buf = vec![0u8; headroom + 65535];
-    while let Ok((n, _from)) = session.conn.read_packet(&mut buf[headroom..]).await {
+    const MAX_UDP_PAYLOAD: usize = 65535;
+    let owned = bridged && session.conn.supports_packet_with_headroom(headroom);
+    let mut scratch = if owned {
+        Vec::new()
+    } else {
+        vec![0; headroom + MAX_UDP_PAYLOAD]
+    };
+    loop {
+        let reply = if owned {
+            session
+                .conn
+                .read_packet_with_headroom(MAX_UDP_PAYLOAD, headroom)
+                .await
+        } else {
+            session
+                .conn
+                .read_packet(&mut scratch[headroom..])
+                .await
+                .map(|(n, from)| (BytesMut::from(&scratch[..headroom + n]), from))
+        };
+        let Ok((packet, from)) = reply else { break };
+        let from = meow_common::canonical_socket_addr(from);
+        let source = if bridged
+            && app_dst == resolved_dst
+            && !from.ip().is_unspecified()
+            && from.port() != 0
+        {
+            if from.is_ipv4() != app_src.is_ipv4() {
+                continue;
+            }
+            from
+        } else {
+            app_dst
+        };
         // Replies are activity too: refresh the NAT sweeper's idle clock.
         session.touch();
-        let msg: UdpMsg = (buf[..headroom + n].to_vec(), app_dst, app_src);
-        if reply_tx.try_send(msg).is_err() {
-            break;
+        let msg = (packet, source, app_src);
+        match reply_tx.try_send(msg) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) if bridged => continue,
+            Err(_) => break,
         }
     }
 }

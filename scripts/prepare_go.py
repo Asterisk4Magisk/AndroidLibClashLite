@@ -47,10 +47,78 @@ def prepare_sources(repo, work, core):
           '\tcase FlowHeaderByte:\n\t\tHandleFlow(bufConn, tunnel, store, additions...)\n\tcase socks5.Version:\n')
     patch('listener/mixed/mixed.go', '\tcase socks5.Version:\n',
           '\tcase socks.FlowHeaderByte:\n\t\tsocks.HandleFlow(bufConn, tunnel, store, additions...)\n\tcase socks5.Version:\n')
+    patch('listener/socks/udp.go', 'import (',
+          'import (\n\t"cfa/native/flowmeta"\n\t"github.com/metacubex/mihomo/common/pool"')
+    patch('listener/socks/udp.go', '\tconn := N.NewEnhancePacketConn(l)',
+          '\tudp := flowmeta.NewUDPPool()\n\tconn := N.NewEnhancePacketConn(l)')
+    patch('listener/socks/udp.go', '\tgo func() {\n\t\tfor {',
+          '\tgo func() {\n'
+          '\t\tvar flowScratch []byte\n'
+          '\t\tdefer func() { _ = pool.Put(flowScratch) }()\n'
+          '\t\tfor {')
+    patch('listener/socks/udp.go', 'data, put, remoteAddr, err := conn.WaitReadFrom()',
+          'data, put, remoteAddr, err := readFlowUDP(l, conn, config.AuthStore, &flowScratch)')
     patch('listener/socks/udp.go', '\t\t\thandleSocksUDP(l, tunnel, data, put, remoteAddr, additions...)',
           '\t\t\tif len(data) > 0 && data[0] == FlowHeaderByte {\n'
-          '\t\t\t\thandleFlowUDP(l, tunnel, data, put, remoteAddr, config.AuthStore, additions...)\n'
+          '\t\t\t\thandleFlowUDP(l, tunnel, data, put, remoteAddr, config.AuthStore, udp, additions...)\n'
           '\t\t\t} else { handleSocksUDP(l, tunnel, data, put, remoteAddr, additions...) }')
+    patch('constant/adapters.go', '''func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
+	return &packetAdapter{
+		packet,
+		metadata,
+		packet.LocalAddr().String(),
+	}
+}''', '''func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
+	var key string
+	if bridge, ok := packet.(interface{ BridgeUDPKey() string }); ok {
+		key = bridge.BridgeUDPKey()
+	} else {
+		key = packet.LocalAddr().String()
+	}
+	return &packetAdapter{packet, metadata, key}
+}
+
+func (s *packetAdapter) BridgeUDPDialContext(ctx context.Context) context.Context {
+	if bridge, ok := s.UDPPacket.(interface{ BridgeUDPDialContext(context.Context) context.Context }); ok {
+		return bridge.BridgeUDPDialContext(ctx)
+	}
+	return ctx
+}''')
+    patch('tunnel/tunnel.go',
+          '\t\t\tctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)\n\t\t\tdefer cancel()',
+          '\t\t\tctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)\n'
+          '\t\t\tdefer cancel()\n'
+          '\t\t\tif bridge, ok := packet.(interface{ BridgeUDPDialContext(context.Context) context.Context }); ok {\n'
+          '\t\t\t\tctx = bridge.BridgeUDPDialContext(ctx)\n\t\t\t}')
+    patch('adapter/outbound/direct.go', 'import (', 'import (\n\t"net"\n\t"cfa/native/flowmeta"')
+    patch('component/dialer/dialer.go', 'func listenConfig(', '''// BridgeUDPShareable checks whether packet binding is independent of the peer.
+func BridgeUDPShareable(options ...Option) bool {
+	if DefaultSocketHook != nil {
+		return true
+	}
+	return applyOptions(options...).interfaceName == "" && DefaultInterface.Load() == "" && DefaultInterfaceFinder.Load() == nil
+}
+
+func listenConfig(''')
+    patch('adapter/outbound/base.go', '\tcase ipstackConn: // exclusion *mipstack.UDPConn\n\t\tbreak',
+          '\tcase ipstackConn: // exclusion *mipstack.UDPConn\n\t\tbreak\n'
+          '\tcase interface{ BridgeUDPLease() }: // bridge leases already have per-flow read deadlines\n\t\tbreak')
+    patch('adapter/outbound/direct.go',
+          '\tpc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())',
+          '''	if flowmeta.HasUDPContext(ctx) && metadata.Type != C.INNER && metadata.Host == "" && dialer.BridgeUDPShareable(d.DialOptions()...) {
+		pc, err := flowmeta.ListenUDP(ctx, d, metadata.AddrPort(), func() (net.PacketConn, error) {
+			pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())
+			if err != nil {
+				return nil, err
+			}
+			return d.loopBack.NewPacketConn(NewPacketConn(pc, d)), nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return NewPacketConn(pc, d), nil
+	}
+	pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())''')
 
     patch('tunnel/tunnel.go', '\t\t\t\tattemptProcessLookup = false\n',
           '\t\t\t\tattemptProcessLookup = false\n'

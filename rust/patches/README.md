@@ -46,6 +46,12 @@ Keep this ordering when adding or renumbering patches.
   results directly to the same history and live feed.
 - `0011-dns-tcp-frame-write.patch` sends the TCP DNS length prefix and
   payload together to avoid waiting on a delayed ACK between them.
+- `0012-bridge-udp-source-port.patch` lets authenticated bridge flows reuse a
+  UDP source port across peers when DIRECT dials each flow's original IP and
+  port. Each destination keeps its own routing session. Socket reuse is scoped
+  to the relay, client address and port, UID, outbound instance, and IP family.
+  Loopback traffic uses a separate socket. Replies carry the actual sender's
+  address and port, including replies from a new peer.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android

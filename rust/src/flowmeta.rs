@@ -5,8 +5,16 @@
 use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 use meow_common::{ConnType, Metadata, Network};
-use meow_tunnel::Tunnel;
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use meow_tunnel::{udp::DEFAULT_UDP_IDLE, Tunnel};
+use std::{
+    collections::HashMap,
+    net::{Ipv6Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 mod codec;
 
@@ -18,6 +26,8 @@ use tokio::{
 };
 
 pub(crate) const MAX_HEADER: usize = 92;
+
+static NEXT_UDP_NAT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn tokens(bytes: &[u8]) -> Result<HashMap<String, String>> {
     let value = crate::profile::decode(bytes)?;
@@ -100,6 +110,7 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
         }
     });
     let flows: FlowTable = Default::default();
+    let bridge_udp = meow_proxy::direct::BridgeUdpPool::new(MAX_HEADER);
     tokio::spawn(async move {
         let mut packet = vec![0; 65535];
         let mut payloads = BytesMut::with_capacity(65535);
@@ -114,14 +125,20 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
             let mut table = flows.lock();
             let sender = table.entry(key).or_insert_with(|| {
                 let (sender, packets) = mpsc::channel(64);
-                tokio::spawn(serve_udp(
-                    key,
-                    address,
-                    packets,
-                    sender.clone(),
-                    flows.clone(),
-                    udp.clone(),
-                    token.clone(),
+                tokio::spawn(bridge_udp.clone().scope(
+                    peer,
+                    header.source,
+                    header.destination,
+                    header.uid,
+                    serve_udp(
+                        key,
+                        address,
+                        packets,
+                        sender.clone(),
+                        flows.clone(),
+                        udp.clone(),
+                        token.clone(),
+                    ),
                 ));
                 sender
             });
@@ -144,51 +161,70 @@ async fn serve_udp(
     token: String,
 ) {
     let (header, peer) = key;
-    let (replies, mut received) = mpsc::channel::<crate::tun2socks::UdpMsg>(256);
-    let readers: crate::tun2socks::ReplyReaders = Default::default();
-    let idle = tokio::time::sleep(Duration::from_secs(60));
-    tokio::pin!(idle);
+    // This key is internal to the NAT table. Authenticated sources use nonzero ports.
+    let nat_id = NEXT_UDP_NAT_ID.fetch_add(1, Ordering::Relaxed);
+    let ingress = crate::tun2socks::BridgeUdpInput {
+        listener: address,
+        uid: header.uid,
+        nat_source: SocketAddr::from((Ipv6Addr::from(u128::from(nat_id)), 0)),
+    };
     loop {
-        tokio::select! {
-            packet = packets.recv() => {
-                let Some(payload) = packet else {
-                    break
-                };
-                crate::tun2socks::dispatch_udp(
-                    &payload,
-                    header.source,
-                    header.destination,
-                    &replies,
-                    &readers,
-                    header.uid,
-                    Some(address),
-                )
-                .await;
-            }
-            reply = received.recv() => {
-                let Some((mut packet, source, destination)) = reply else {
-                    break
-                };
-                let reply = Header {
-                    source,
-                    destination,
-                    udp: true,
-                    uid: header.uid
-                };
-                if let Ok(n) = encode_into(reply, &token, &mut packet[..MAX_HEADER]) {
-                    let _ = udp.send_to(&packet[MAX_HEADER - n..], peer).await;
+        let (replies, mut received) = mpsc::channel::<crate::tun2socks::UdpMsg>(256);
+        let readers: crate::tun2socks::ReplyReaders = Default::default();
+        let mut tasks = tokio::task::JoinSet::new();
+        let idle = tokio::time::sleep(DEFAULT_UDP_IDLE);
+        tokio::pin!(idle);
+        loop {
+            tokio::select! {
+                packet = packets.recv() => {
+                    let Some(payload) = packet else {
+                        break
+                    };
+                    crate::tun2socks::dispatch_udp(
+                        &payload,
+                        header.source,
+                        header.destination,
+                        &replies,
+                        &readers,
+                        Some((ingress, &mut tasks)),
+                    ).await;
+                }
+                reply = received.recv() => {
+                    let Some((mut packet, source, destination)) = reply else {
+                        break
+                    };
+                    let reply = Header {
+                        source,
+                        destination,
+                        udp: true,
+                        uid: header.uid
+                    };
+                    if let Ok(n) = encode_into(reply, &token, &mut packet[..MAX_HEADER]) {
+                        let _ = udp.send_to(&packet[MAX_HEADER - n..], peer).await;
+                    }
+                }
+                _ = &mut idle => {
+                    if packets.is_empty() && received.is_empty() {
+                        break;
+                    }
                 }
             }
-            _ = &mut idle => break,
+            idle.as_mut()
+                .reset(tokio::time::Instant::now() + DEFAULT_UDP_IDLE);
         }
-        idle.as_mut()
-            .reset(tokio::time::Instant::now() + Duration::from_secs(60));
-    }
-    let mut table = flows.lock();
-    if table
-        .get(&key)
-        .is_some_and(|current| current.same_channel(&sender))
-    {
-        table.remove(&key);
+        // The closed reply channel wakes every reader, including an idle proxy.
+        // Release its NAT session and lease before a new packet can redial this peer.
+        drop(received);
+        while tasks.join_next().await.is_some() {}
+        let mut table = flows.lock();
+        if packets.is_empty() {
+            if table
+                .get(&key)
+                .is_some_and(|current| current.same_channel(&sender))
+            {
+                table.remove(&key);
+            }
+            return;
+        }
     }
 }
