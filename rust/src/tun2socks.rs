@@ -14,6 +14,7 @@
 use crate::engine;
 use crate::logging;
 use crate::platform as owner;
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use meow_common::{ConnType, Metadata, Network, ProxyConn};
 use meow_dns::{events::QueryUid, DnsServer};
@@ -37,14 +38,14 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::warn;
 
-pub(crate) type UdpMsg = (Vec<u8>, SocketAddr, SocketAddr);
+type UdpMsg = (Bytes, SocketAddr, SocketAddr);
 type AnyIpPktFrame = Vec<u8>;
 type FlowTasks = Arc<Mutex<Vec<JoinHandle<()>>>>;
 type NatKey = (SocketAddr, SocketAddr);
 /// The NAT session each running reply reader serves, by NAT key. Holding the
 /// session (not just the key) lets a replacement session get its own reader
 /// while the evicted one's reader is still winding down.
-pub(crate) type ReplyReaders = Arc<Mutex<HashMap<NatKey, Arc<UdpSession>>>>;
+type ReplyReaders = Arc<Mutex<HashMap<NatKey, Arc<UdpSession>>>>;
 
 static TUN2SOCKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TUN2SOCKS_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -266,15 +267,15 @@ async fn run_tun2socks(
                                     };
                                     if let Some(tunnel) = engine::tunnel() {
                                         let deadline = Instant::now() + DNS_TASK_TIMEOUT;
-                                        let uid = pending_dns_uid(tunnel.inner(), src, dst, deadline);
+                                        let uid = pending_dns_uid(&tunnel, src, dst, deadline);
                                         if let Ok(response) = DnsServer::handle_query_with_deadline(
                                             &payload, &tunnel.resolver(), uid, deadline,
                                         ).await {
-                                            let _ = reply_tx.send((response, dst, src)).await;
+                                            let _ = reply_tx.send((Bytes::from(response), dst, src)).await;
                                         }
                                     }
                                 } else {
-                                    dispatch_udp(&payload, src, dst, &reply_tx, &readers, None, None).await;
+                                    dispatch_udp(&payload, src, dst, &reply_tx, &readers).await;
                                 }
                             });
                             track_flow_task(&flow_tasks_lwip, handle);
@@ -414,7 +415,7 @@ fn tcp_dns_owner(
     const RETRY_DELAY: Duration = Duration::from_millis(250);
     let mut connection: Option<(tokio::sync::watch::Receiver<Option<Option<u32>>>, Instant)> = None;
     move || {
-        if !owner::process_lookup_enabled() {
+        if tunnel.process_lookup_mode() == meow_common::ProcessLookupMode::Off {
             return QueryUid::Known(None);
         }
         if let Some((receiver, _)) = &connection {
@@ -422,7 +423,7 @@ fn tcp_dns_owner(
                 return QueryUid::Known(Some(uid));
             }
         }
-        if !meow_dns::events::has_subscribers() || !owner::needs_owner(tunnel.inner()) {
+        if !meow_dns::events::has_subscribers() || !owner::needs_owner(&tunnel) {
             return QueryUid::Known(None);
         }
         if let Some((receiver, started)) = &connection {
@@ -448,7 +449,7 @@ fn tcp_dns_owner(
 }
 
 fn pending_dns_uid(
-    tunnel: &meow_tunnel::tunnel::TunnelInner,
+    tunnel: &meow_tunnel::Tunnel,
     source: SocketAddr,
     destination: SocketAddr,
     deadline: Instant,
@@ -483,7 +484,6 @@ async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: S
     tracing::debug!("tun2socks: dispatch {} -> {}", src_addr, dst_addr);
 
     let mut metadata = Metadata {
-        process_info_complete: true,
         network: Network::Tcp,
         conn_type: ConnType::Inner,
         src_ip: Some(src_addr.ip()),
@@ -492,12 +492,12 @@ async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: S
         dst_port: dst_addr.port(),
         ..Default::default()
     };
-    if owner::needs_owner(tunnel.inner()) {
-        apply_owner(
-            &mut metadata,
-            owner::lookup(owner::IPPROTO_TCP, src_addr, dst_addr).await,
-        );
-    }
+    let owner = if owner::needs_owner(&tunnel) {
+        owner::lookup(owner::IPPROTO_TCP, src_addr, dst_addr).await
+    } else {
+        None
+    };
+    apply_owner(&mut metadata, owner);
 
     let proxy_conn: Box<dyn ProxyConn> = Box::new(NetstackConn(stream));
     let inner = tunnel.inner().clone();
@@ -508,13 +508,21 @@ async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: S
 /// Tag a flow with the app that opened it (see [`owner`]): the uid feeds
 /// UID rules, the package name PROCESS-NAME rules and the connections list.
 pub(crate) fn apply_owner(metadata: &mut Metadata, owner: Option<owner::Owner>) {
-    let Some(owner) = owner else {
-        return;
-    };
-    metadata.uid = Some(owner.uid);
-    if let Some(package) = owner.package {
-        metadata.process = (&*package).into();
+    if let Some(owner) = owner {
+        metadata.uid = Some(owner.uid);
+        if let Some(package) = owner.package {
+            metadata.process = (&*package).into();
+        }
     }
+    // The authenticated UID and every lookup outcome, including a miss, are final.
+    // The native matcher and ledger share this memo across metadata clones.
+    metadata.flow_lookup.record_process(metadata.uid.map(|uid| {
+        meow_common::process_lookup::ProcessInfo {
+            name: metadata.process.to_string(),
+            path: metadata.process_path.to_string(),
+            uid: Some(uid),
+        }
+    }));
 }
 
 struct NetstackConn(lwip::TcpStream);
@@ -553,14 +561,12 @@ impl ProxyConn for NetstackConn {}
 // UDP dispatch
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn dispatch_udp(
+async fn dispatch_udp(
     payload: &[u8],
     src: SocketAddr,
     dst: SocketAddr,
     reply_tx: &mpsc::Sender<UdpMsg>,
     reply_readers: &ReplyReaders,
-    supplied_uid: Option<u32>,
-    inbound: Option<SocketAddr>,
 ) {
     let Some(tunnel) = engine::tunnel() else {
         return;
@@ -568,19 +574,8 @@ pub(crate) async fn dispatch_udp(
     let inner = tunnel.inner();
 
     let mut metadata = Metadata {
-        process_info_complete: true,
         network: Network::Udp,
-        conn_type: if inbound.is_some() {
-            ConnType::Tun
-        } else {
-            ConnType::Inner
-        },
-        in_name: if inbound.is_some() {
-            "asterisk-bridge".into()
-        } else {
-            Default::default()
-        },
-        in_port: inbound.map(|address| address.port()).unwrap_or_default(),
+        conn_type: ConnType::Inner,
         src_ip: Some(src.ip()),
         src_port: src.port(),
         dst_ip: Some(dst.ip()),
@@ -609,12 +604,12 @@ pub(crate) async fn dispatch_udp(
 
     // Rules run once per flow, on the packet that opens its session; the
     // packets after it skip the owner lookup's binder round trip.
-    if !inner.nat_table.contains_key(&key) && owner::needs_owner(inner) {
-        apply_owner(
-            &mut metadata,
-            owner::lookup_bridge(owner::IPPROTO_UDP, src, dst, supplied_uid).await,
-        );
-    }
+    let owner = if !inner.nat_table.contains_key(&key) {
+        owner::lookup_bridge(&tunnel, owner::IPPROTO_UDP, src, dst, None).await
+    } else {
+        None
+    };
+    apply_owner(&mut metadata, owner);
 
     meow_tunnel::udp::handle_udp(inner, payload, src, metadata).await;
 
@@ -640,7 +635,6 @@ pub(crate) async fn dispatch_udp(
         reply_tx.clone(),
         reply_readers.clone(),
         Arc::clone(inner),
-        inbound.is_some(),
     );
 }
 
@@ -652,10 +646,9 @@ fn spawn_udp_reply_reader(
     reply_tx: mpsc::Sender<UdpMsg>,
     reply_readers: ReplyReaders,
     tunnel_inner: Arc<meow_tunnel::tunnel::TunnelInner>,
-    bridged: bool,
 ) {
     tokio::spawn(async move {
-        let relay = relay_udp_replies(&session, app_src, app_dst, &reply_tx, bridged);
+        let relay = relay_udp_replies(&session, app_src, app_dst, &reply_tx);
         tokio::pin!(relay);
         // The read is polled in place rather than raced against a timeout:
         // cancelling a read mid-datagram would desync a stream-framed
@@ -700,19 +693,15 @@ async fn relay_udp_replies(
     app_src: SocketAddr,
     app_dst: SocketAddr,
     reply_tx: &mpsc::Sender<UdpMsg>,
-    bridged: bool,
 ) {
-    let headroom = if bridged {
-        crate::flowmeta::MAX_HEADER
-    } else {
-        0
-    };
-    let mut buf = vec![0u8; headroom + 65535];
-    while let Ok((n, _from)) = session.conn.read_packet(&mut buf[headroom..]).await {
+    let mut buf = vec![0; 65535];
+    while let Ok((n, _)) = session.conn.read_packet(&mut buf).await {
         // Replies are activity too: refresh the NAT sweeper's idle clock.
         session.touch();
-        let msg: UdpMsg = (buf[..headroom + n].to_vec(), app_dst, app_src);
-        if reply_tx.try_send(msg).is_err() {
+        if reply_tx
+            .try_send((Bytes::copy_from_slice(&buf[..n]), app_dst, app_src))
+            .is_err()
+        {
             break;
         }
     }

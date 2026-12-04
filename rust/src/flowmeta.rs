@@ -3,8 +3,8 @@
 
 //! Authenticated PROXY v2 input for the application's local traffic bridges.
 use anyhow::{bail, Result};
-use bytes::{Bytes, BytesMut};
 use meow_common::{ConnType, Metadata, Network};
+use meow_listener::UdpAssociation;
 use meow_tunnel::Tunnel;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -14,7 +14,6 @@ use codec::{encode_into, parse, Header};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, UdpSocket},
-    sync::mpsc,
 };
 
 pub(crate) const MAX_HEADER: usize = 92;
@@ -72,9 +71,8 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
                     return;
                 };
                 let mut metadata = Metadata {
-                    process_info_complete: true,
                     network: Network::Tcp,
-                    conn_type: ConnType::Tun,
+                    conn_type: ConnType::Socks5,
                     in_name: "asterisk-bridge".into(),
                     in_port: address.port(),
                     src_ip: Some(h.source.ip()),
@@ -83,112 +81,71 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
                     dst_port: h.destination.port(),
                     ..Default::default()
                 };
-                if crate::platform::needs_owner(tunnel.inner()) {
-                    crate::tun2socks::apply_owner(
-                        &mut metadata,
-                        crate::platform::lookup_bridge(
-                            crate::platform::IPPROTO_TCP,
-                            h.source,
-                            h.destination,
-                            h.uid,
-                        )
-                        .await,
-                    );
-                }
+                apply_identity(&tunnel, &mut metadata, h).await;
                 meow_tunnel::tcp::handle_tcp(tunnel.inner(), Box::new(stream), metadata).await;
             });
         }
     });
-    let flows: FlowTable = Default::default();
+    let token = Arc::<str>::from(token);
     tokio::spawn(async move {
+        let mut sessions = HashMap::new();
         let mut packet = vec![0; 65535];
-        let mut payloads = BytesMut::with_capacity(65535);
-        while let Ok((size, peer)) = udp.recv_from(&mut packet).await {
-            let Ok((header, n)) = parse(&packet[..size], &token, true) else {
-                continue;
-            };
-            // Share receive storage across queued datagrams; copy outside the table lock.
-            payloads.extend_from_slice(&packet[n..size]);
-            let payload = payloads.split().freeze();
-            let key = (header, peer);
-            let mut table = flows.lock();
-            let sender = table.entry(key).or_insert_with(|| {
-                let (sender, packets) = mpsc::channel(64);
-                tokio::spawn(serve_udp(
-                    key,
-                    address,
-                    packets,
-                    sender.clone(),
-                    flows.clone(),
-                    udp.clone(),
-                    token.clone(),
-                ));
-                sender
-            });
-            let _ = sender.try_send(payload);
+        let mut inbound = Metadata {
+            in_name: "asterisk-bridge".into(),
+            in_port: address.port(),
+            ..Default::default()
+        };
+        let mut sweep = tokio::time::interval(Duration::from_secs(30));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                received = udp.recv_from(&mut packet) => {
+                    let Ok((size, peer)) = received else { break };
+                    let Ok((header, offset)) = parse(&packet[..size], &token, true) else { continue };
+                    inbound.src_ip = Some(header.source.ip());
+                    inbound.src_port = header.source.port();
+                    let association = sessions.entry((peer, header.source, header.uid))
+                        .or_insert_with(UdpAssociation::default);
+                    let _ = association.send(tunnel.inner(), &udp, peer, &inbound, header.destination,
+                        &packet[offset..size], move |inner, mut metadata| async move {
+                            apply_identity(&Tunnel::from_inner(inner), &mut metadata, header).await;
+                            metadata
+                        }, || {
+                            let token = Arc::clone(&token);
+                            move |out, from, payload_len| {
+                                let source = meow_common::canonical_socket_addr(*from);
+                                let reply = Header { source, destination: header.source, ..header };
+                                let mut prefix = [0; MAX_HEADER];
+                                if source.port() == 0 { return false; }
+                                let Ok(n) = encode_into(reply, &token, &mut prefix) else { return false };
+                                let max_wire = if peer.ip().to_canonical().is_ipv4() { 65507 } else { 65527 };
+                                if n + payload_len > max_wire { return false; }
+                                out.extend_from_slice(&prefix[MAX_HEADER - n..]);
+                                true
+                            }
+                        });
+                }
+                _ = sweep.tick() => sessions.retain(|_, flows| flows.retain_active()),
+            }
         }
     });
     Ok(())
 }
 
-type FlowKey = (Header, SocketAddr);
-type FlowTable = Arc<parking_lot::Mutex<HashMap<FlowKey, mpsc::Sender<Bytes>>>>;
-
-async fn serve_udp(
-    key: FlowKey,
-    address: SocketAddr,
-    mut packets: mpsc::Receiver<Bytes>,
-    sender: mpsc::Sender<Bytes>,
-    flows: FlowTable,
-    udp: Arc<UdpSocket>,
-    token: String,
-) {
-    let (header, peer) = key;
-    let (replies, mut received) = mpsc::channel::<crate::tun2socks::UdpMsg>(256);
-    let readers: crate::tun2socks::ReplyReaders = Default::default();
-    let idle = tokio::time::sleep(Duration::from_secs(60));
-    tokio::pin!(idle);
-    loop {
-        tokio::select! {
-            packet = packets.recv() => {
-                let Some(payload) = packet else {
-                    break
-                };
-                crate::tun2socks::dispatch_udp(
-                    &payload,
-                    header.source,
-                    header.destination,
-                    &replies,
-                    &readers,
-                    header.uid,
-                    Some(address),
-                )
-                .await;
-            }
-            reply = received.recv() => {
-                let Some((mut packet, source, destination)) = reply else {
-                    break
-                };
-                let reply = Header {
-                    source,
-                    destination,
-                    udp: true,
-                    uid: header.uid
-                };
-                if let Ok(n) = encode_into(reply, &token, &mut packet[..MAX_HEADER]) {
-                    let _ = udp.send_to(&packet[MAX_HEADER - n..], peer).await;
-                }
-            }
-            _ = &mut idle => break,
-        }
-        idle.as_mut()
-            .reset(tokio::time::Instant::now() + Duration::from_secs(60));
-    }
-    let mut table = flows.lock();
-    if table
-        .get(&key)
-        .is_some_and(|current| current.same_channel(&sender))
-    {
-        table.remove(&key);
-    }
+async fn apply_identity(tunnel: &Tunnel, metadata: &mut Metadata, header: Header) {
+    metadata.uid = header.uid;
+    let protocol = if header.udp {
+        crate::platform::IPPROTO_UDP
+    } else {
+        crate::platform::IPPROTO_TCP
+    };
+    let owner = crate::platform::lookup_bridge(
+        tunnel,
+        protocol,
+        header.source,
+        header.destination,
+        header.uid,
+    )
+    .await;
+    crate::tun2socks::apply_owner(metadata, owner);
 }

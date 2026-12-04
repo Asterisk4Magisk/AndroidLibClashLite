@@ -1,0 +1,217 @@
+diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
+--- a/crates/meow-listener/src/lib.rs
++++ b/crates/meow-listener/src/lib.rs
+@@ -49,4 +52,6 @@
+ #[cfg(feature = "listener-socks5")]
+ mod socks5_udp;
++#[cfg(feature = "listener-socks5")]
++pub use socks5_udp::UdpAssociation;
+ #[cfg(feature = "listener-tproxy")]
+ pub mod tproxy;
+diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/socks5_udp.rs
+--- a/crates/meow-listener/src/socks5_udp.rs
++++ b/crates/meow-listener/src/socks5_udp.rs
+@@ -83,4 +83,68 @@
+         self.task.abort();
+     }
++}
++
++/// Per-client UDP sessions for an authenticated packet listener.
++#[derive(Default)]
++pub struct UdpAssociation(HashMap<SessionKey, Session>);
++
++impl UdpAssociation {
++    pub fn retain_active(&mut self) -> bool {
++        sweep_idle(&mut self.0);
++        !self.0.is_empty()
++    }
++
++    pub fn send<F, E>(
++        &mut self,
++        inner: &Arc<TunnelInner>,
++        relay: &Arc<UdpSocket>,
++        peer: SocketAddr,
++        metadata: &Metadata,
++        destination: SocketAddr,
++        payload: &[u8],
++        prepare: impl FnOnce(Arc<TunnelInner>, Metadata) -> F,
++        encode: impl FnOnce() -> E,
++    ) -> Result<(), String>
++    where
++        F: std::future::Future<Output = Metadata> + Send + 'static,
++        E: Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
++    {
++        let client = SocketAddr::new(
++            metadata.src_ip.ok_or("missing source IP")?,
++            metadata.src_port,
++        );
++        dispatch_datagram(
++            inner,
++            relay,
++            &mut self.0,
++            client,
++            peer,
++            metadata,
++            (Some(destination.ip()), "", destination.port()),
++            payload,
++            prepare,
++            encode,
++        )
++    }
++}
++
++fn sweep_idle(nat: &mut HashMap<SessionKey, Session>) {
++    let idle_ms = meow_tunnel::udp::DEFAULT_UDP_IDLE.as_millis() as u64;
++    nat.retain(|_, session| {
++        // A dead session (task exited — dial failure, write
++        // error, or reply-reader death) is evicted promptly
++        // instead of waiting for its next datagram.
++        if session.dead.load(Ordering::Relaxed) {
++            return false;
++        }
++        let now = monotonic_ms() as meow_common::atomic::Uint;
++        let last = session.last_activity_ms.load(Ordering::Relaxed);
++        #[allow(
++            clippy::useless_conversion,
++            reason = "identity on 64-bit; u32→u64 widening on mips32"
++        )]
++        let elapsed = u64::from(now.wrapping_sub(last));
++        elapsed < idle_ms
++    });
+ }
+
+@@ -200,21 +264,5 @@
+             }
+             _ = sweeper.tick() => {
+-                let idle_ms = meow_tunnel::udp::DEFAULT_UDP_IDLE.as_millis() as u64;
+-                nat.retain(|_, session| {
+-                    // A dead session (task exited — dial failure, write
+-                    // error, or reply-reader death) is evicted promptly
+-                    // instead of waiting for its next datagram.
+-                    if session.dead.load(Ordering::Relaxed) {
+-                        return false;
+-                    }
+-                    let now = monotonic_ms() as meow_common::atomic::Uint;
+-                    let last = session.last_activity_ms.load(Ordering::Relaxed);
+-                    #[allow(
+-                        clippy::useless_conversion,
+-                        reason = "identity on 64-bit; u32→u64 widening on mips32"
+-                    )]
+-                    let elapsed = u64::from(now.wrapping_sub(last));
+-                    elapsed < idle_ms
+-                });
++                sweep_idle(&mut nat);
+             }
+         }
+@@ -242,9 +290,43 @@
+ ) -> Result<(), String> {
+     let (dst_ip, host, dst_port, data_off) = parse_udp_request(datagram)?;
++    dispatch_datagram(
++        inner,
++        relay,
++        nat,
++        client,
++        client,
++        inbound,
++        (dst_ip, &host, dst_port),
++        &datagram[data_off..],
++        |_, metadata| std::future::ready(metadata),
++        || socks5_reply_header,
++    )
++}
++
++fn socks5_reply_header(out: &mut SmallVec<[u8; 1500]>, addr: &SocketAddr, _: usize) -> bool {
++    encode_udp_header(out, addr);
++    true
++}
++
++fn dispatch_datagram<F, E>(
++    inner: &Arc<TunnelInner>,
++    relay: &Arc<UdpSocket>,
++    nat: &mut HashMap<SessionKey, Session>,
++    client: SocketAddr,
++    peer: SocketAddr,
++    inbound: &Metadata,
++    (dst_ip, host, dst_port): (Option<IpAddr>, &str, u16),
++    payload: &[u8],
++    prepare: impl FnOnce(Arc<TunnelInner>, Metadata) -> F,
++    encode: impl FnOnce() -> E,
++) -> Result<(), String>
++where
++    F: std::future::Future<Output = Metadata> + Send + 'static,
++    E: Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
++{
+     if dst_ip.is_none() && host.is_empty() {
+         return Err("UDP request with neither IP nor domain".into());
+     }
+-    let host = Metadata::lower_host(&host);
+-    let payload = &datagram[data_off..];
++    let host = Metadata::lower_host(host);
+     // The destination the client claimed, captured before
+     // `pre_handle_metadata` can clear `dst_ip` on a fake-IP rewrite: a
+@@ -342,8 +424,9 @@
+         nat,
+         key,
+-        client,
+-        metadata,
++        peer,
++        prepare(Arc::clone(inner), metadata),
+         claimed,
+         SmallVec::from_slice(payload),
++        encode(),
+     )
+ }
+@@ -426,7 +509,8 @@
+     key: SessionKey,
+     client: SocketAddr,
+-    metadata: Metadata,
++    metadata: impl std::future::Future<Output = Metadata> + Send + 'static,
+     claimed: Option<SocketAddr>,
+     first: SmallVec<[u8; 1500]>,
++    encode: impl Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
+ ) -> Result<(), String> {
+     // Capacity bound: a unique-destination flood must not grow the table
+@@ -451,4 +535,5 @@
+         Arc::clone(&last_activity_ms),
+         Arc::clone(&dead),
++        encode,
+     ))
+     .abort_handle();
+@@ -498,5 +583,5 @@
+     inner: Arc<TunnelInner>,
+     relay: Arc<UdpSocket>,
+-    mut metadata: Metadata,
++    metadata: impl std::future::Future<Output = Metadata> + Send,
+     claimed: Option<SocketAddr>,
+     client: SocketAddr,
+@@ -504,4 +589,5 @@
+     last_activity_ms: Arc<AtomicU>,
+     dead: Arc<AtomicBool>,
++    encode: impl Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
+ ) {
+     // Guard: whatever happens below, mark the session dead on exit so the
+@@ -518,4 +604,5 @@
+     let mut flush = inner.udp_flush_watch();
+
++    let mut metadata = metadata.await;
+     let outcome = async {
+         if matches!(
+@@ -614,5 +701,7 @@
+             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
+                 let mut out: SmallVec<[u8; 1500]> = SmallVec::new();
+-                encode_udp_header(&mut out, &src);
++                if !encode(&mut out, &src, m) {
++                    continue;
++                }
+                 out.extend_from_slice(&rbuf[..m]);
+                 if relay.send_to(&out, client).await.is_err() {
+@@ -1541,7 +1630,8 @@
+                 key.clone(),
+                 client,
+-                Metadata::default(),
++                std::future::ready(Metadata::default()),
+                 None,
+                 SmallVec::from_slice(b"payload"),
++                socks5_reply_header,
+             )
+             .unwrap();

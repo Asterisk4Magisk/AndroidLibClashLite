@@ -25,9 +25,11 @@ func MarkSocket(fd int) {
 }
 
 func QuerySocketUid(source, target net.Addr) int {
-	_, bridged := source.(interface{ FlowUID() uint32 })
-	if owner, ok := source.(interface{ FlowUID() uint32 }); ok && owner.FlowUID() != ^uint32(0) {
-		return int(owner.FlowUID())
+	owner, bridged := source.(interface{ FlowUID() uint32 })
+	if bridged {
+		if uid := owner.FlowUID(); uid != flowmeta.UnknownUID {
+			return int(uid)
+		}
 	}
 	if raw, ok := source.(interface{ RawAddr() net.Addr }); ok {
 		source = raw.RawAddr()

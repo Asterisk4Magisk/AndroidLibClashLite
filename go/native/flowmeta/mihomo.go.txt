@@ -4,13 +4,18 @@
 package socks
 
 import (
+	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"cfa/native/flowmeta"
 	"github.com/metacubex/mihomo/adapter/inbound"
+	P "github.com/metacubex/mihomo/common/net/packet"
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/auth"
 	C "github.com/metacubex/mihomo/constant"
@@ -19,11 +24,51 @@ import (
 
 const FlowHeaderByte = '\r'
 
+var nextFlowListener atomic.Uint64
+
 func flowVerifier(store auth.AuthStore) func(string) bool {
 	return func(token string) bool {
-		a := store.Authenticator()
-		return a != nil && slices.Contains(a.Users(), flowmeta.Username) && a.Verify(flowmeta.Username, token)
+		a := flowAuthenticator(store)
+		return a != nil && a.Verify(flowmeta.Username, token)
 	}
+}
+
+func flowAuthenticator(store auth.AuthStore) auth.Authenticator {
+	if store != nil {
+		if a := store.Authenticator(); a != nil && slices.Contains(a.Users(), flowmeta.Username) {
+			return a
+		}
+	}
+	return nil
+}
+
+func readFlowUDP(pc net.PacketConn, ordinary P.WaitReadFrom, store auth.AuthStore, scratch *[]byte) ([]byte, func(), net.Addr, error) {
+	if flowAuthenticator(store) != nil {
+		// Keep a full-size buffer for bridge datagrams; transfer only the
+		// size class needed for a packet that leaves the listener goroutine.
+		if *scratch == nil {
+			*scratch = pool.Get(65535)
+		}
+		n, source, err := pc.ReadFrom(*scratch)
+		if err != nil || n == 0 {
+			return nil, nil, source, err
+		}
+		payload := (*scratch)[:n]
+		if n > cap(payload)/2 {
+			*scratch = nil
+		} else {
+			payload = pool.Get(n)
+			copy(payload, (*scratch)[:n])
+		}
+		return payload, func() { _ = pool.Put(payload) }, source, nil
+	}
+	data, put, source, err := ordinary.WaitReadFrom()
+	if err == nil && len(data) == pool.UDPBufferSize && data[0] == FlowHeaderByte {
+		// An authenticator change while the smaller read was pending must
+		// not allow a potentially truncated bridge datagram to be forwarded.
+		return nil, put, source, flowmeta.ErrHeader
+	}
+	return data, put, source, err
 }
 
 // HandleFlow is enabled only by the reserved account on a private loopback inbound.
@@ -37,19 +82,42 @@ func HandleFlow(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions 
 	_ = conn.SetReadDeadline(time.Time{})
 	_, metadata := inbound.NewSocket(socks5.AddrFromStdAddrPort(h.Destination), conn, C.SOCKS5, additions...)
 	metadata.SrcIP, metadata.SrcPort = h.Source.Addr(), h.Source.Port()
+	metadata.Uid = h.UID
 	metadata.RawSrcAddr = flowmeta.OwnerAddr{Addr: h.Addr(true), UID: h.UID}
 	metadata.RawDstAddr = h.Addr(false)
 	tunnel.HandleTCPConn(conn, metadata)
 }
 
 type flowPacket struct {
-	*packet
+	packet
 	header flowmeta.Header
 	token  string
+	source flowUDPAddr
 }
 
-func (p *flowPacket) LocalAddr() net.Addr {
-	return flowmeta.OwnerAddr{Addr: p.header.Addr(true), UID: p.header.UID}
+type flowUDPAddr struct {
+	flowmeta.OwnerAddr
+	key string
+}
+
+func (a flowUDPAddr) BridgeUDPKey() string { return a.key }
+func (p *flowPacket) LocalAddr() net.Addr  { return p.source }
+
+// A native SOCKS5 association follows its client across destinations. The private
+// listener also receives multiple original clients and UIDs through one relay.
+func flowUDPKey(listenerID uint64, relay netip.AddrPort, h flowmeta.Header) string {
+	// A leading NUL keeps this key distinct from native printable socket addresses.
+	var key [49]byte
+	binary.BigEndian.PutUint64(key[1:9], listenerID)
+	binary.BigEndian.PutUint32(key[9:13], h.UID)
+	offset := 13
+	for _, address := range [...]netip.AddrPort{h.Source, relay} {
+		ip := address.Addr().As16()
+		copy(key[offset:], ip[:])
+		binary.BigEndian.PutUint16(key[offset+16:], address.Port())
+		offset += 18
+	}
+	return string(key[:])
 }
 
 func (p *flowPacket) WriteBack(b []byte, remote net.Addr) (int, error) {
@@ -60,23 +128,35 @@ func (p *flowPacket) WriteBack(b []byte, remote net.Addr) (int, error) {
 		var err error
 		source, err = netip.ParseAddrPort(remote.String())
 		if err != nil {
-			return 0, err
+			return 0, nil
 		}
 	}
-	packet := pool.Get(flowmeta.MaxHeader + len(b))
+	// The loopback relay may use a different IP family from the flow in its header.
+	maxWire := 65527
+	if p.rAddr.(*net.UDPAddr).AddrPort().Addr().Unmap().Is4() {
+		maxWire = 65507
+	}
+	bufferSize := flowmeta.MaxHeader + len(b)
+	if bufferSize > maxWire {
+		bufferSize = maxWire
+	}
+	packet := pool.Get(bufferSize)
 	defer pool.Put(packet)
 	n, err := p.header.Reverse(source).MarshalTo(packet, p.token)
-	if err != nil {
-		return 0, err
+	if err != nil || n+len(b) > maxWire {
+		return 0, nil
 	}
 	copy(packet[n:], b)
 	if _, err = p.pc.WriteTo(packet[:n+len(b)], p.rAddr); err != nil {
+		if errors.Is(err, syscall.EMSGSIZE) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	return len(b), nil
 }
 
-func handleFlowUDP(pc net.PacketConn, tunnel C.Tunnel, b []byte, put func(), remote net.Addr, store auth.AuthStore, additions ...inbound.Addition) {
+func handleFlowUDP(pc net.PacketConn, tunnel C.Tunnel, b []byte, put func(), remote net.Addr, store auth.AuthStore, listenerID uint64, additions ...inbound.Addition) {
 	h, n, token, err := flowmeta.ParseAuth(b, true, flowVerifier(store))
 	if err != nil {
 		if put != nil {
@@ -84,6 +164,15 @@ func handleFlowUDP(pc net.PacketConn, tunnel C.Tunnel, b []byte, put func(), rem
 		}
 		return
 	}
-	p := &flowPacket{packet: &packet{pc: pc, rAddr: remote, payload: b[n:], put: put}, header: h, token: token}
-	tunnel.HandleUDPPacket(inbound.NewPacket(socks5.AddrFromStdAddrPort(h.Destination), p, C.SOCKS5, additions...))
+	source := flowUDPAddr{flowmeta.OwnerAddr{Addr: h.Addr(true), UID: h.UID}, flowUDPKey(listenerID, remote.(*net.UDPAddr).AddrPort(), h)}
+	p := &flowPacket{packet: packet{pc: pc, rAddr: remote, payload: b[n:], put: put}, header: h, token: token, source: source}
+	metadata := &C.Metadata{
+		NetWork: C.UDP, Type: C.SOCKS5, Uid: h.UID,
+		SrcIP: h.Source.Addr(), SrcPort: h.Source.Port(),
+		DstIP: h.Destination.Addr(), DstPort: h.Destination.Port(),
+		RawSrcAddr: p.LocalAddr(), RawDstAddr: net.UDPAddrFromAddrPort(h.Destination),
+	}
+	inbound.ApplyAdditions(metadata, inbound.WithInAddr(p.InAddr()))
+	inbound.ApplyAdditions(metadata, additions...)
+	tunnel.HandleUDPPacket(p, metadata)
 }

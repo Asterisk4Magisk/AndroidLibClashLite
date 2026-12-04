@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 
 	"cfa/native/app"
+	"cfa/native/flowmeta"
 	"cfa/native/platform"
 
 	"github.com/metacubex/mihomo/component/dialer"
@@ -32,11 +33,12 @@ func Init(home, versionName string, platformVersion int) {
 			return "", process.ErrInvalidNetwork
 		}
 
-		uid := app.QuerySocketUid(metadata.RawSrcAddr, metadata.RawDstAddr)
-		if uid < 0 {
-			return "", process.ErrNotFound
-		}
-		if uid >= 0 {
+		uid := int(metadata.Uid)
+		if _, bridged := src.(interface{ FlowUID() uint32 }); !bridged || metadata.Uid == flowmeta.UnknownUID {
+			uid = app.QuerySocketUid(src, dst)
+			if uid < 0 {
+				return "", process.ErrNotFound
+			}
 			metadata.Uid = uint32(uid)
 		}
 		pkg := app.QueryAppByUid(uid)

@@ -47,14 +47,50 @@ def prepare_sources(repo, work, core):
           '\tcase FlowHeaderByte:\n\t\tHandleFlow(bufConn, tunnel, store, additions...)\n\tcase socks5.Version:\n')
     patch('listener/mixed/mixed.go', '\tcase socks5.Version:\n',
           '\tcase socks.FlowHeaderByte:\n\t\tsocks.HandleFlow(bufConn, tunnel, store, additions...)\n\tcase socks5.Version:\n')
+    patch('listener/socks/udp.go', 'import (',
+          'import (\n\t"github.com/metacubex/mihomo/common/pool"')
+    patch('listener/socks/udp.go', '\tconn := N.NewEnhancePacketConn(l)',
+          '\tlistenerID := nextFlowListener.Add(1)\n\tconn := N.NewEnhancePacketConn(l)')
+    patch('listener/socks/udp.go', '\tgo func() {\n\t\tfor {',
+          '\tgo func() {\n'
+          '\t\tvar flowScratch []byte\n'
+          '\t\tdefer func() { _ = pool.Put(flowScratch) }()\n'
+          '\t\tfor {')
+    patch('listener/socks/udp.go', 'data, put, remoteAddr, err := conn.WaitReadFrom()',
+          'data, put, remoteAddr, err := readFlowUDP(l, conn, config.AuthStore, &flowScratch)')
     patch('listener/socks/udp.go', '\t\t\thandleSocksUDP(l, tunnel, data, put, remoteAddr, additions...)',
           '\t\t\tif len(data) > 0 && data[0] == FlowHeaderByte {\n'
-          '\t\t\t\thandleFlowUDP(l, tunnel, data, put, remoteAddr, config.AuthStore, additions...)\n'
+          '\t\t\t\thandleFlowUDP(l, tunnel, data, put, remoteAddr, config.AuthStore, listenerID, additions...)\n'
           '\t\t\t} else { handleSocksUDP(l, tunnel, data, put, remoteAddr, additions...) }')
+    patch('constant/metadata.go', 'func (m *Metadata) SourceValid() bool {',
+          '''// UDPSourceKey identifies the client for XUDP resumption.
+func (m *Metadata) UDPSourceKey() string {
+	if source, ok := m.RawSrcAddr.(interface{ BridgeUDPKey() string }); ok {
+		return source.BridgeUDPKey()
+	}
+	return m.SourceAddress()
+}
 
+func (m *Metadata) SourceValid() bool {''')
+    patch('constant/adapters.go',
+          'func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {',
+          'func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {\n'
+          '\tif source, ok := metadata.RawSrcAddr.(interface{ BridgeUDPKey() string }); ok {\n'
+          '\t\treturn &packetAdapter{packet, metadata, source.BridgeUDPKey()}\n\t}')
+    for protocol in ('vless', 'vmess'):
+        patch(f'adapter/outbound/{protocol}.go', 'utils.GlobalID(metadata.SourceAddress())',
+              'utils.GlobalID(metadata.UDPSourceKey())')
     patch('tunnel/tunnel.go', '\t\t\t\tattemptProcessLookup = false\n',
           '\t\t\t\tattemptProcessLookup = false\n'
           '\t\t\t\tif process.AsteriskFlowOwner(metadata) {\n\t\t\t\t\treturn\n\t\t\t\t}\n')
+    patch('rules/common/uid.go', 'import (', 'import (\n\t"cfa/native/flowmeta"\n')
+    patch('rules/common/uid.go', '\tif helper.FindProcess != nil {',
+          '\t_, bridged := metadata.RawSrcAddr.(interface{ FlowUID() uint32 })\n'
+          '\tif helper.FindProcess != nil && (!bridged || metadata.Uid == flowmeta.UnknownUID) {')
+    patch('rules/common/uid.go', '\tif metadata.Uid != 0 {',
+          '\tvalid := metadata.Uid != 0\n'
+          '\tif bridged {\n\t\tvalid = metadata.Uid != flowmeta.UnknownUID\n\t}\n'
+          '\tif valid {')
     # Manual JNI/API group tests use the caller's URL. Background health checks
     # and automatic selection keep the group's configured testUrl.
     patch('adapter/outboundgroup/urltest.go',

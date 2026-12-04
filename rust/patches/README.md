@@ -26,9 +26,6 @@ Keep this ordering when adding or renumbering patches.
   REJECT, declared proxies, declared groups) independently of dependency build
   order. The primary outbound remains the default without moving it in the list;
   saved selections take precedence and removed selections fall back to the primary.
-- `0005-inbound-process-authority.patch`: lets an inbound finish owner lookup with
-  an unknown result or disable it by policy. Rule enrichment and the traffic
-  ledger respect that result instead of scanning the original socket again.
 - `0006-http-process-lookup.patch`: lets the Android embedder attribute plain HTTP
   and CONNECT connections using the accepted socket's original endpoints. The
   existing lookup policy and authoritative unknown results also apply here.
@@ -46,6 +43,10 @@ Keep this ordering when adding or renumbering patches.
   results directly to the same history and live feed.
 - `0011-dns-tcp-frame-write.patch` sends the TCP DNS length prefix and
   payload together to avoid waiting on a delayed ACK between them.
+- `0012-socks5-udp-association.patch` exposes the native SOCKS5 UDP session
+  table to authenticated bridge listeners. Both inputs use the same destination
+  keys, routing, packet connections, reply source, and idle eviction. The bridge
+  supplies authenticated flow metadata and encodes the reply in PROXY v2.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android

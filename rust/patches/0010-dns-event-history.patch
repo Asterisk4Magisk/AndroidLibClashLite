@@ -66,7 +66,7 @@ index 84ebe94..bb1fba2 100644
 -        let (pending, receiver) = mpsc::channel(64);
 -        let (events, _) = broadcast::channel(64);
 -        let output = events.clone();
-+    fn new(attribute_uid: bool) -> Self {
++    fn new(attribute_uid: impl Fn() -> bool + Send + 'static) -> Self {
 +        let (pending, receiver) = mpsc::channel(PENDING_CAPACITY);
 +        let (live, _) = broadcast::channel(HISTORY_CAPACITY + PENDING_CAPACITY);
 +        let events = Arc::new(Mutex::new(EventFeed {
@@ -91,7 +91,7 @@ index 84ebe94..bb1fba2 100644
  static SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
  static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-+pub fn start_collection(attribute_uid: bool) {
++pub fn start_collection(attribute_uid: impl Fn() -> bool + Send + 'static) {
 +    let mut feed = FEED.write();
 +    feed.get_or_insert_with(|| Feed::new(attribute_uid));
 +    ENABLED.store(true, Ordering::Relaxed);
@@ -275,7 +275,7 @@ index 84ebe94..bb1fba2 100644
 -    deferred: mpsc::WeakSender<PendingEvent>,
 +    output: Arc<Mutex<EventFeed>>,
      runtime: tokio::runtime::Handle,
-+    attribute_uid: bool,
++    attribute_uid: impl Fn() -> bool + Send + 'static,
  ) {
      let slots = Arc::new(Semaphore::new(DEFERRED_UID_LIMIT));
      while let Some(mut event) = pending.blocking_recv() {
@@ -283,7 +283,7 @@ index 84ebe94..bb1fba2 100644
 -            break;
 -        }
 -        if let Some(uid) = ready_uid(&mut event.uid) {
-+        if !attribute_uid {
++        if !attribute_uid() {
 +            event.uid = QueryUid::Known(None);
 +        } else if let Some(uid) = ready_uid(&mut event.uid) {
              event.uid = QueryUid::Known(uid);

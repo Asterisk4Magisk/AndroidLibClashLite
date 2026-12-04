@@ -9,11 +9,9 @@ var flowOwnerResolver func(*C.Metadata)
 
 // Bridge ownership must never fall through to a lookup of the relay socket.
 func AsteriskFlowOwner(metadata *C.Metadata) bool {
-	owner, ok := metadata.RawSrcAddr.(interface{ FlowUID() uint32 })
-	if !ok {
+	if _, ok := metadata.RawSrcAddr.(interface{ FlowUID() uint32 }); !ok {
 		return false
 	}
-	metadata.Uid = owner.FlowUID()
 	if flowOwnerResolver != nil {
 		flowOwnerResolver(metadata)
 	}

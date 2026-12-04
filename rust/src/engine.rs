@@ -138,12 +138,6 @@ fn start_inner(
         bail!("home and baseDirectory must be absolute paths");
     }
     let (raw, settings, controller_unix) = parse(bytes)?;
-    let (profile, _) = crate::profile::decode_core(bytes)?;
-    let process_mode = profile
-        .get("find-process-mode")
-        .and_then(|value| value.as_str())
-        .unwrap_or("strict")
-        .to_owned();
     #[cfg(unix)]
     let flow_tokens = crate::flowmeta::tokens(bytes)?;
     #[cfg(not(unix))]
@@ -156,8 +150,6 @@ fn start_inner(
     let result = crate::get_runtime().block_on(async {
         let config = meow_config::build_config(raw, Some(Path::new(base))).await?;
         meow_api::ensure_listeners_supported(&config.listeners.named, crate::listeners::supported)?;
-        crate::platform::configure_process_mode(&process_mode);
-        meow_dns::events::start_collection(crate::platform::process_lookup_enabled());
         let mut session = start_config(
             Path::new(home),
             config,
@@ -201,6 +193,11 @@ async fn start_config(
     tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
     tunnel.set_mode(config.general.mode);
+    tunnel.set_process_lookup_mode(config.general.find_process_mode);
+    let dns_tunnel = tunnel.clone();
+    meow_dns::events::start_collection(move || {
+        dns_tunnel.process_lookup_mode() != meow_common::ProcessLookupMode::Off
+    });
     tunnel.set_connection_notes(config.general.connection_notes);
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
     tunnel.update_routing(

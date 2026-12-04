@@ -15,15 +15,8 @@ mod packages;
 #[cfg(unix)]
 mod socket_owner;
 
-pub(crate) fn configure_process_mode(mode: &str) {
-    demand::configure(mode);
-}
-pub(crate) fn process_lookup_enabled() -> bool {
-    demand::enabled()
-}
-
-pub(crate) fn needs_owner(inner: &meow_tunnel::tunnel::TunnelInner) -> bool {
-    demand::needed(inner)
+pub(crate) fn needs_owner(tunnel: &meow_tunnel::Tunnel) -> bool {
+    demand::needed(tunnel) != demand::Demand::None
 }
 
 struct Callbacks {
@@ -89,13 +82,31 @@ pub const IPPROTO_UDP: i32 = 17;
 
 #[cfg(unix)]
 pub async fn lookup_bridge(
+    tunnel: &meow_tunnel::Tunnel,
     protocol: i32,
     source: SocketAddr,
     destination: SocketAddr,
     uid: Option<u32>,
 ) -> Option<Owner> {
-    if is_installed() {
-        return lookup(protocol, source, destination).await;
+    let demand = demand::needed(tunnel);
+    if demand == demand::Demand::None || (uid.is_some() && demand == demand::Demand::Uid) {
+        return None;
+    }
+    let callbacks = CALLBACKS.read().clone();
+    if let Some(callbacks) = callbacks {
+        return tokio::task::spawn_blocking(move || {
+            if demand == demand::Demand::Uid {
+                Some(Owner {
+                    uid: callbacks.uid(protocol, source, destination).ok()?,
+                    package: None,
+                })
+            } else {
+                callbacks.owner(protocol, source, destination, uid).ok()
+            }
+        })
+        .await
+        .ok()
+        .flatten();
     }
     if let Some(uid) = uid {
         if let Some(package) = packages::cached(uid) {
@@ -118,7 +129,9 @@ pub async fn lookup_bridge(
         let uid = socket_owner::lookup(protocol == IPPROTO_UDP, source, destination)?;
         Some(Owner {
             uid,
-            package: packages::lookup(uid),
+            package: (demand == demand::Demand::Process)
+                .then(|| packages::lookup(uid))
+                .flatten(),
         })
     })
     .await
@@ -128,7 +141,7 @@ pub async fn lookup_bridge(
 
 pub async fn lookup(protocol: i32, source: SocketAddr, destination: SocketAddr) -> Option<Owner> {
     let callbacks = CALLBACKS.read().clone()?;
-    tokio::task::spawn_blocking(move || callbacks.owner(protocol, source, destination).ok())
+    tokio::task::spawn_blocking(move || callbacks.owner(protocol, source, destination, None).ok())
         .await
         .ok()
         .flatten()
@@ -147,11 +160,11 @@ pub(crate) async fn lookup_uid(
 }
 
 fn lookup_proxy_process(
-    inner: &meow_tunnel::tunnel::TunnelInner,
+    tunnel: &meow_tunnel::Tunnel,
     source: SocketAddr,
     destination: SocketAddr,
 ) -> meow_listener::process::ProcessLookupFuture {
-    let needed = needs_owner(inner);
+    let needed = needs_owner(tunnel);
     Box::pin(async move {
         if !needed {
             return None;
@@ -166,10 +179,19 @@ fn lookup_proxy_process(
 }
 
 impl Callbacks {
-    fn owner(&self, protocol: i32, source: SocketAddr, destination: SocketAddr) -> Result<Owner> {
+    fn owner(
+        &self,
+        protocol: i32,
+        source: SocketAddr,
+        destination: SocketAddr,
+        supplied: Option<u32>,
+    ) -> Result<Owner> {
         let mut env = self.vm.attach_current_thread()?;
         let result = env.with_local_frame(8, |env| -> Result<Owner> {
-            let uid = self.query_uid(env, protocol, source, destination)?;
+            let uid = match supplied {
+                Some(uid) => uid,
+                None => self.query_uid(env, protocol, source, destination)?,
+            };
             let package = env
                 .call_method(
                     &self.object,

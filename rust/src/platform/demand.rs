@@ -1,40 +1,29 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: LGPL-3.0
 
-use meow_common::{Rule, RuleType, TunnelMode};
+use meow_common::{ProcessLookupMode, Rule, RuleType, TunnelMode};
+use meow_tunnel::Tunnel;
 use parking_lot::RwLock;
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Arc, Weak,
-};
+use std::sync::{Arc, Weak};
 
-static MODE: AtomicU8 = AtomicU8::new(1);
 type Rules = Vec<Box<dyn Rule>>;
-static RULES: RwLock<Option<(Weak<Rules>, bool)>> = RwLock::new(None);
-
-pub(super) fn configure(mode: &str) {
-    MODE.store(
-        match mode {
-            "off" => 0,
-            "always" => 2,
-            _ => 1,
-        },
-        Ordering::Relaxed,
-    );
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Demand {
+    None,
+    Uid,
+    Process,
 }
+static RULES: RwLock<Option<(Weak<Rules>, Demand)>> = RwLock::new(None);
 
-pub(super) fn enabled() -> bool {
-    MODE.load(Ordering::Relaxed) != 0
-}
-
-pub(super) fn needed(inner: &meow_tunnel::tunnel::TunnelInner) -> bool {
-    match MODE.load(Ordering::Relaxed) {
-        0 => return false,
-        2 => return true,
-        _ => {}
+pub(super) fn needed(tunnel: &Tunnel) -> Demand {
+    match tunnel.process_lookup_mode() {
+        ProcessLookupMode::Off => return Demand::None,
+        ProcessLookupMode::Always => return Demand::Process,
+        ProcessLookupMode::Strict => {}
     }
+    let inner = tunnel.inner();
     if !matches!(*inner.mode.read(), TunnelMode::Rule) {
-        return false;
+        return Demand::None;
     }
     let rules = Arc::clone(&inner.route.read().rules);
     if let Some((previous, needed)) = &*RULES.read() {
@@ -47,19 +36,20 @@ pub(super) fn needed(inner: &meow_tunnel::tunnel::TunnelInner) -> bool {
     }
     // Providers and compound rules may change their process requirements
     // without replacing the route. Conservatively enrich those flows.
-    let needed = rules.iter().any(|rule| {
-        matches!(
-            rule.rule_type(),
-            RuleType::ProcessName
-                | RuleType::ProcessPath
-                | RuleType::Uid
-                | RuleType::RuleSet
-                | RuleType::And
-                | RuleType::Or
-                | RuleType::Not
-                | RuleType::SubRule
-        )
-    });
+    let needed = rules
+        .iter()
+        .map(|rule| match rule.rule_type() {
+            RuleType::Uid => Demand::Uid,
+            RuleType::RuleSet
+            | RuleType::And
+            | RuleType::Or
+            | RuleType::Not
+            | RuleType::SubRule => Demand::Process,
+            _ if rule.should_find_process() => Demand::Process,
+            _ => Demand::None,
+        })
+        .max()
+        .unwrap_or(Demand::None);
     *RULES.write() = Some((Arc::downgrade(&rules), needed));
     needed
 }
