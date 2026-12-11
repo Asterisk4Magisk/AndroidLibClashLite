@@ -177,9 +177,9 @@ options, `unified-delay`, `tcp-concurrent` and unsupported TUN tuning fields.
 These options cannot block startup and do not change existing Meow behavior.
 Diagnostics omit option values, subscription URLs and credentials. Startup/load
 also logs these warnings, so existing callers need no diagnostic integration.
-Unsupported nodes/rules follow upstream's policy, including unavailable proxy
-placeholders; `strict: true` enables upstream's stricter validation. Malformed YAML, failed
-decryption, unavailable resources and port binding failures remain real errors.
+Unsupported proxy types can still use unavailable placeholders. Malformed YAML,
+failed decryption, unavailable resources and port binding failures remain
+validation errors.
 
 For Rust ROOT `PUT /configs`, changes to named/shorthand listeners, controller,
 secret, external UI, inbound authentication, sniffer or `tcp-keepalive*` settings

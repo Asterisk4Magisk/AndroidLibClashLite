@@ -1,7 +1,8 @@
 diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
+index 262b781..90556d2 100644
 --- a/crates/meow-listener/src/lib.rs
 +++ b/crates/meow-listener/src/lib.rs
-@@ -49,4 +52,6 @@
+@@ -57,4 +57,6 @@ pub mod socks5;
  #[cfg(feature = "listener-socks5")]
  mod socks5_udp;
 +#[cfg(feature = "listener-socks5")]
@@ -9,21 +10,23 @@ diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
  #[cfg(feature = "listener-tproxy")]
  pub mod tproxy;
 diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/socks5_udp.rs
+index d843766..7ec8428 100644
 --- a/crates/meow-listener/src/socks5_udp.rs
 +++ b/crates/meow-listener/src/socks5_udp.rs
-@@ -83,4 +83,68 @@
-         self.task.abort();
-     }
-+}
-+
+@@ -103,4 +103,72 @@ impl Drop for Session {
+ }
+
 +/// Per-client UDP sessions for an authenticated packet listener.
 +#[derive(Default)]
-+pub struct UdpAssociation(HashMap<SessionKey, Session>);
++pub struct UdpAssociation {
++    nat: HashMap<SessionKey, Session>,
++    queued_bytes: Arc<AtomicUsize>,
++}
 +
 +impl UdpAssociation {
 +    pub fn retain_active(&mut self) -> bool {
-+        sweep_idle(&mut self.0);
-+        !self.0.is_empty()
++        sweep_idle(&mut self.nat);
++        !self.nat.is_empty()
 +    }
 +
 +    pub fn send<F, E>(
@@ -39,7 +42,7 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +    ) -> Result<(), String>
 +    where
 +        F: std::future::Future<Output = Metadata> + Send + 'static,
-+        E: Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
++        E: Fn(&mut UdpFrame, &SocketAddr, Option<&str>, usize) -> bool + Send + 'static,
 +    {
 +        let client = SocketAddr::new(
 +            metadata.src_ip.ok_or("missing source IP")?,
@@ -48,7 +51,8 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +        dispatch_datagram(
 +            inner,
 +            relay,
-+            &mut self.0,
++            &mut self.nat,
++            &self.queued_bytes,
 +            client,
 +            peer,
 +            metadata,
@@ -78,9 +82,11 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +        let elapsed = u64::from(now.wrapping_sub(last));
 +        elapsed < idle_ms
 +    });
- }
-
-@@ -200,21 +264,5 @@
++}
++
+ /// Handle a SOCKS5 UDP ASSOCIATE request. `control` is the TCP control
+ /// connection (request already consumed by the caller). An advertised source
+@@ -225,21 +293,5 @@ pub async fn handle_udp_associate(
              }
              _ = sweeper.tick() => {
 -                let idle_ms = meow_tunnel::udp::DEFAULT_UDP_IDLE.as_millis() as u64;
@@ -103,13 +109,14 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +                sweep_idle(&mut nat);
              }
          }
-@@ -242,9 +290,43 @@
+@@ -281,9 +333,54 @@ fn handle_client_datagram_metered(
  ) -> Result<(), String> {
      let (dst_ip, host, dst_port, data_off) = parse_udp_request(datagram)?;
 +    dispatch_datagram(
 +        inner,
 +        relay,
 +        nat,
++        queued_bytes,
 +        client,
 +        client,
 +        inbound,
@@ -120,8 +127,17 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +    )
 +}
 +
-+fn socks5_reply_header(out: &mut SmallVec<[u8; 1500]>, addr: &SocketAddr, _: usize) -> bool {
-+    encode_udp_header(out, addr);
++fn socks5_reply_header(
++    out: &mut UdpFrame,
++    addr: &SocketAddr,
++    domain: Option<&str>,
++    _: usize,
++) -> bool {
++    if let Some(host) = domain {
++        encode_udp_domain_header(out, host, addr.port());
++    } else {
++        encode_udp_header(out, addr);
++    }
 +    true
 +}
 +
@@ -129,6 +145,7 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +    inner: &Arc<TunnelInner>,
 +    relay: &Arc<UdpSocket>,
 +    nat: &mut HashMap<SessionKey, Session>,
++    queued_bytes: &Arc<AtomicUsize>,
 +    client: SocketAddr,
 +    peer: SocketAddr,
 +    inbound: &Metadata,
@@ -139,7 +156,7 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +) -> Result<(), String>
 +where
 +    F: std::future::Future<Output = Metadata> + Send + 'static,
-+    E: Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
++    E: Fn(&mut UdpFrame, &SocketAddr, Option<&str>, usize) -> bool + Send + 'static,
 +{
      if dst_ip.is_none() && host.is_empty() {
          return Err("UDP request with neither IP nor domain".into());
@@ -149,7 +166,7 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +    let host = Metadata::lower_host(host);
      // The destination the client claimed, captured before
      // `pre_handle_metadata` can clear `dst_ip` on a fake-IP rewrite: a
-@@ -342,8 +424,9 @@
+@@ -394,6 +491,6 @@ fn handle_client_datagram_metered(
          nat,
          key,
 -        client,
@@ -157,61 +174,100 @@ diff --git a/crates/meow-listener/src/socks5_udp.rs b/crates/meow-listener/src/s
 +        peer,
 +        prepare(Arc::clone(inner), metadata),
          claimed,
-         SmallVec::from_slice(payload),
+         QueuedPacket {
+@@ -401,4 +498,5 @@ fn handle_client_datagram_metered(
+             _charge: charge,
+         },
 +        encode(),
      )
  }
-@@ -426,7 +509,8 @@
+@@ -489,7 +587,8 @@ fn start_session(
      key: SessionKey,
      client: SocketAddr,
 -    metadata: Metadata,
 +    metadata: impl std::future::Future<Output = Metadata> + Send + 'static,
      claimed: Option<SocketAddr>,
-     first: SmallVec<[u8; 1500]>,
-+    encode: impl Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
+     first: QueuedPacket,
++    encode: impl Fn(&mut UdpFrame, &SocketAddr, Option<&str>, usize) -> bool + Send + 'static,
  ) -> Result<(), String> {
      // Capacity bound: a unique-destination flood must not grow the table
-@@ -451,4 +535,5 @@
+@@ -520,4 +619,5 @@ fn start_session(
          Arc::clone(&last_activity_ms),
          Arc::clone(&dead),
 +        encode,
      ))
      .abort_handle();
-@@ -498,5 +583,5 @@
+@@ -570,5 +670,5 @@ async fn run_session(
      inner: Arc<TunnelInner>,
      relay: Arc<UdpSocket>,
 -    mut metadata: Metadata,
 +    metadata: impl std::future::Future<Output = Metadata> + Send,
      claimed: Option<SocketAddr>,
-     client: SocketAddr,
-@@ -504,4 +589,5 @@
+     fake_ip: Option<IpAddr>,
+@@ -578,4 +678,5 @@ async fn run_session(
      last_activity_ms: Arc<AtomicU>,
      dead: Arc<AtomicBool>,
-+    encode: impl Fn(&mut SmallVec<[u8; 1500]>, &SocketAddr, usize) -> bool + Send + 'static,
++    encode: impl Fn(&mut UdpFrame, &SocketAddr, Option<&str>, usize) -> bool + Send + 'static,
  ) {
      // Guard: whatever happens below, mark the session dead on exit so the
-@@ -518,4 +604,5 @@
-     let mut flush = inner.udp_flush_watch();
-
-+    let mut metadata = metadata.await;
-     let outcome = async {
+@@ -588,6 +689,10 @@ async fn run_session(
+     }
+     let _dead_guard = DeadOnExit(Arc::clone(&dead));
+-    // This watch was taken at admission, so queued work is covered even
+-    // when an outbound-interface change precedes the task's first poll.
++    // The watch covers both the embedder's metadata lookup and the outbound dial.
++    let mut metadata = tokio::select! {
++        biased;
++        () = flush.flushed() => return,
++        metadata = metadata => metadata,
++    };
+     let establish = async {
          if matches!(
-@@ -614,5 +701,7 @@
-             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
-                 let mut out: SmallVec<[u8; 1500]> = SmallVec::new();
--                encode_udp_header(&mut out, &src);
-+                if !encode(&mut out, &src, m) {
+@@ -699,5 +804,5 @@ async fn run_session(
+                     }
+                 };
+-                match (fake_ip, &reply_host) {
++                let (source, domain) = match (fake_ip, &reply_host) {
+                     // With local evidence of the dialed peer, restore the
+                     // fake-IP source only for that peer. Without evidence the
+@@ -707,5 +812,5 @@ async fn run_session(
+                     // the claimed fake source instead.
+                     (Some(fake), _) if reply_match_ip.is_none_or(|ip| src_ip == ip) => {
+-                        encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
++                        (SocketAddr::new(fake, src.port()), None)
+                     }
+                     // A bound protocol without per-packet source addresses
+@@ -713,14 +818,15 @@ async fn run_session(
+                     // That absence of wire truth is what the domain form
+                     // restores; a concrete source is preserved instead.
+-                    (_, Some(host)) if src_ip.is_unspecified() => {
+-                        encode_udp_domain_header(&mut out, host, src.port());
+-                    }
++                    (_, Some(host)) if src_ip.is_unspecified() => (src, Some(host.as_str())),
+                     // A fake-IP client cannot use a wildcard source, but a
+                     // bound conn's unspecified source is known to mean the
+                     // single association target rather than a foreign sender.
+                     (Some(fake), _) if src_ip.is_unspecified() => {
+-                        encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
++                        (SocketAddr::new(fake, src.port()), None)
+                     }
+-                    _ => encode_udp_header(&mut out, &src),
++                    _ => (src, None),
++                };
++                if !encode(&mut out, &source, domain, m) {
 +                    continue;
-+                }
+                 }
                  out.extend_from_slice(&rbuf[..m]);
-                 if relay.send_to(&out, client).await.is_err() {
-@@ -1541,7 +1630,8 @@
+@@ -3009,5 +3115,5 @@ dns:
                  key.clone(),
                  client,
 -                Metadata::default(),
 +                std::future::ready(Metadata::default()),
                  None,
-                 SmallVec::from_slice(b"payload"),
+                 QueuedPacket {
+@@ -3015,4 +3121,5 @@ dns:
+                     _charge: MeterCharge::acquire(&meter, b"payload".len()).unwrap(),
+                 },
 +                socks5_reply_header,
              )
              .unwrap();

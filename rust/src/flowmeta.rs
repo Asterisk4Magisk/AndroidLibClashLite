@@ -112,7 +112,7 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
                             metadata
                         }, || {
                             let token = Arc::clone(&token);
-                            move |out, from, payload_len| {
+                            move |out, from, _domain, payload_len| {
                                 let source = meow_common::canonical_socket_addr(*from);
                                 let reply = Header { source, destination: header.source, ..header };
                                 let mut prefix = [0; MAX_HEADER];

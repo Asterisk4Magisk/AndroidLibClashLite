@@ -1,19 +1,19 @@
 diff --git a/crates/meow-config/src/ech_dns.rs b/crates/meow-config/src/ech_dns.rs
-index 9ff3bb3..46de6fc 100644
+index 84dd9e3..c745518 100644
 --- a/crates/meow-config/src/ech_dns.rs
 +++ b/crates/meow-config/src/ech_dns.rs
-@@ -105,6 +105,9 @@ const _: fn() = || {
- /// missing / unreadable resolv.conf) fall back to a short list of well-known
- /// public resolvers so ECH lookups still succeed in unconfigured environments.
+@@ -65,6 +65,9 @@ pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
+ /// well-known public resolvers so ECH lookups still succeed in unconfigured
+ /// environments.
  async fn system_nameservers() -> Vec<SocketAddr> {
-+    if let Some(servers) = meow_dns::system_dns::servers() {
-+        return servers.as_ref().clone();
++    if let Some(servers) = meow_dns::system_nameserver_override() {
++        return servers.to_vec();
 +    }
-     let mut out = Vec::new();
-     #[cfg(unix)]
-     {
+     let mut out = meow_dns::resolv_conf_nameservers().await;
+     if out.is_empty() {
+         // Fallback: well-known public resolvers.
 diff --git a/crates/meow-dns/src/cache.rs b/crates/meow-dns/src/cache.rs
-index 7352ccf..3751f79 100644
+index 7352ccf..4b87d08 100644
 --- a/crates/meow-dns/src/cache.rs
 +++ b/crates/meow-dns/src/cache.rs
 @@ -271,6 +271,7 @@ const SHARDS: usize = 16;
@@ -30,7 +30,7 @@ index 7352ccf..3751f79 100644
  impl DnsCache {
 +    fn refresh_network(&self) {
 +        let mut previous = self.network_generation.lock();
-+        let generation = crate::system_dns::generation();
++        let generation = crate::system::host_generation();
 +        if *previous != generation {
 +            self.clear();
 +            *previous = generation;
@@ -39,7 +39,7 @@ index 7352ccf..3751f79 100644
 +
      pub fn new(capacity: usize) -> Self {
          Self {
-+            network_generation: Mutex::new(crate::system_dns::generation()),
++            network_generation: Mutex::new(crate::system::host_generation()),
              cache: std::array::from_fn(|_| Mutex::new(LruCache::unbounded())),
              reverse: std::array::from_fn(|_| Mutex::new(LruCache::unbounded())),
              fwd_shard_cap: per_shard_cap(capacity.max(SHARDS), 8),
@@ -60,264 +60,104 @@ index 7352ccf..3751f79 100644
          let mut reverse = shard.lock();
          let now = Instant::now();
 diff --git a/crates/meow-dns/src/client.rs b/crates/meow-dns/src/client.rs
-index b0b1676..4ecdfcc 100644
+index 5a912ec..d516f07 100644
 --- a/crates/meow-dns/src/client.rs
 +++ b/crates/meow-dns/src/client.rs
-@@ -695,6 +695,7 @@ pub(crate) struct FamilySet {
- }
-
- enum Transport {
-+    System,
-     Udp {
-         addr: SocketAddr,
-     },
-@@ -743,12 +744,35 @@ impl Transport {
-             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
-             #[cfg(feature = "quic-dns")]
-             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
--            Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
-+            Self::System | Self::RCode { .. } => {
-+                unreachable!("transport has no fixed dial address")
+@@ -2273,10 +2273,18 @@ impl DnsClient {
+                     "system nameservers use the system network and cannot be proxied",
+                 ));
+             }
++            let generation = crate::system::host_generation();
+             let servers = crate::system::nameservers().await;
+             let deadline = active_query_deadline()
+                 .or_else(|| tokio::time::Instant::now().checked_add(self.timeout));
+-            return exchange_system(&servers, wire, expected, deadline, self.timeout).await;
++            let result = exchange_system(&servers, wire, expected, deadline, self.timeout).await;
++            if generation != crate::system::host_generation() {
++                return Err(ClientError::Io(io::Error::new(
++                    io::ErrorKind::Interrupted,
++                    "system DNS changed",
++                )));
 +            }
++            return result;
          }
-     }
- }
-
- impl DnsClient {
-+    pub fn system() -> Self {
-+        Self {
-+            transport: Transport::System,
-+            timeout: DEFAULT_QUERY_TIMEOUT,
-+            proxy: None,
-+            proxy_target: None,
-+            #[cfg(feature = "encrypted")]
-+            tls_extra_roots: Vec::new(),
-+            label: Some(Arc::from("system")),
-+            tcp_pool: Pool::new(TCP_POOL_CAPACITY, TCP_POOL_IDLE_TIMEOUT),
-+            #[cfg(feature = "encrypted")]
-+            tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
-+            #[cfg(feature = "encrypted")]
-+            tls_pool_disabled: false,
-+            #[cfg(feature = "encrypted")]
-+            doh_h2: parking_lot::Mutex::default(),
-+            #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
-+            probe_dead: std::sync::atomic::AtomicUsize::new(0),
-+        }
-+    }
-+
-     /// Plain DNS over UDP.
-     pub fn udp(addr: SocketAddr) -> Self {
-         Self {
-@@ -1187,6 +1211,7 @@ impl DnsClient {
-                     }
-                     None => socket_label(*addr, 53),
-                 },
-+                Transport::System => "system".into(),
-                 Transport::RCode { code } => format!("rcode:{code:?}"),
-                 #[cfg(feature = "encrypted")]
-                 Transport::Dot { addr, sni, .. } => {
-@@ -2084,6 +2109,41 @@ impl DnsClient {
-         wire: &[u8],
-         expected: &ExpectedResponse,
-     ) -> Result<Message, ClientError> {
-+        if matches!(self.transport, Transport::System) {
-+            use futures::stream::{FuturesUnordered, StreamExt};
-+            let generation = crate::system_dns::generation();
-+            let addresses = crate::resolver::system_nameservers().await;
-+            let mut pending = FuturesUnordered::new();
-+            for address in addresses {
-+                pending.push(async move {
-+                    if let Some(proxy) = &self.proxy {
-+                        let response = Self::tcp(address).proxy_tcp_exchange(proxy, wire).await?;
-+                        decode_validated_response(&response, expected)
-+                    } else {
-+                        udp_exchange(address, wire, expected).await
-+                    }
-+                });
-+            }
-+            let mut error = None;
-+            while let Some(result) = pending.next().await {
-+                if generation != crate::system_dns::generation() {
-+                    return Err(ClientError::Io(io::Error::new(
-+                        io::ErrorKind::Interrupted,
-+                        "system DNS changed",
-+                    )));
-+                }
-+                match result {
-+                    Ok(response) => return Ok(response),
-+                    Err(e) => error = prefer_errno(error, Some(e)),
-+                }
-+            }
-+            return Err(error.unwrap_or_else(|| {
-+                ClientError::Io(io::Error::new(
-+                    io::ErrorKind::NotConnected,
-+                    "no physical-network DNS servers",
-+                ))
-+            }));
-+        }
          if let Some(proxy) = self.proxy.as_ref() {
              if let Transport::Udp { addr } = &self.transport {
-                 if proxy.support_udp() && self.proxy_target.is_none() {
-@@ -2091,6 +2151,7 @@ impl DnsClient {
-                 }
-             }
-             match &self.transport {
-+                Transport::System => unreachable!(),
-                 Transport::Udp { .. } | Transport::Tcp { .. } => {
-                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
-                     return decode_validated_response(&response, expected);
-@@ -2113,6 +2174,7 @@ impl DnsClient {
-             }
-         }
-         match &self.transport {
-+            Transport::System => unreachable!(),
-             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
-             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
-             Transport::RCode { .. } => Err(ClientError::Protocol(
 diff --git a/crates/meow-dns/src/lib.rs b/crates/meow-dns/src/lib.rs
-index c70ee94..d78e554 100644
+index a59511f..7943c85 100644
 --- a/crates/meow-dns/src/lib.rs
 +++ b/crates/meow-dns/src/lib.rs
-@@ -11,6 +11,7 @@ pub mod host_resolver_hook;
- pub mod resolver;
- pub mod response_policy;
- pub mod server;
-+pub mod system_dns;
- pub mod upstream;
-
- #[cfg(feature = "quic-dns")]
+@@ -44,6 +44,8 @@ pub use server::{
+ pub use system::{
+     parse_nameserver_token as parse_system_nameserver_token, resolv_conf_nameservers,
+ };
+-pub use system::{set_tun_dns_guard_exclusions, update_system_nameservers};
++pub use system::{
++    set_tun_dns_guard_exclusions, system_nameserver_override, update_system_nameservers,
++};
+ pub use system_hosts::SystemHosts;
+ pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
 diff --git a/crates/meow-dns/src/resolver.rs b/crates/meow-dns/src/resolver.rs
-index d5ccc1b..137a17b 100644
+index 171b435..5cded04 100644
 --- a/crates/meow-dns/src/resolver.rs
 +++ b/crates/meow-dns/src/resolver.rs
-@@ -436,7 +436,10 @@ fn clamp_ttl(raw: Duration) -> Duration {
- /// unconfigured environment. This mirrors mihomo's behaviour and the helper of
- /// the same name in `meow-config::ech_dns`; the logic is duplicated rather than
- /// shared because `meow-config` depends on `meow-dns`, not the reverse.
--async fn system_nameservers() -> Vec<SocketAddr> {
-+pub(crate) async fn system_nameservers() -> Vec<SocketAddr> {
-+    if let Some(servers) = crate::system_dns::servers() {
-+        return servers.as_ref().clone();
+@@ -557,6 +557,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
+ /// fall back to well-known public resolvers so bootstrap still succeeds in an
+ /// unconfigured environment. This mirrors mihomo's behaviour.
+ async fn system_nameservers() -> Vec<SocketAddr> {
++    if let Some(servers) = crate::system_nameserver_override() {
++        return servers.to_vec();
 +    }
-     let mut out = Vec::new();
-     #[cfg(unix)]
-     {
-@@ -1219,6 +1222,13 @@ impl Resolver {
-         resolved: &HashMap<String, IpAddr>,
-         proxy: Option<Arc<dyn meow_common::Proxy>>,
-     ) -> DnsClient {
-+        if matches!(url, NameServerUrl::System) {
-+            let client = DnsClient::system();
-+            return match proxy {
-+                Some(p) => client.with_proxy(p),
-+                None => client,
-+            };
-+        }
-         let (socket_addr, proxy_target) = match url {
-             NameServerUrl::Udp { addr, port }
-             | NameServerUrl::Tcp { addr, port }
-@@ -1257,6 +1267,7 @@ impl Resolver {
-                 };
-                 (SocketAddr::new(ip, *port), proxy_target)
-             }
-+            NameServerUrl::System => unreachable!(),
-             NameServerUrl::RCode { code, .. } => {
-                 let client = DnsClient::rcode(*code);
-                 let client = match proxy {
-@@ -1327,7 +1338,7 @@ impl Resolver {
-                     )
-                 }
-             }
--            NameServerUrl::RCode { .. } => {
-+            NameServerUrl::System | NameServerUrl::RCode { .. } => {
-                 unreachable!("rcode nameservers return before socket client construction")
-             }
-         };
-diff --git a/crates/meow-dns/src/system_dns.rs b/crates/meow-dns/src/system_dns.rs
-new file mode 100644
-index 0000000..91f5d90
---- /dev/null
-+++ b/crates/meow-dns/src/system_dns.rs
-@@ -0,0 +1,29 @@
-+//! Physical-network resolver snapshots supplied by an Android embedder.
-+use std::{
-+    net::SocketAddr,
-+    sync::{
-+        atomic::{AtomicUsize, Ordering},
-+        Arc, LazyLock, RwLock,
-+    },
+     let mut out = crate::system::resolv_conf_nameservers().await;
+     if out.is_empty() {
+         // Fallback: well-known public resolvers.
+diff --git a/crates/meow-dns/src/system.rs b/crates/meow-dns/src/system.rs
+index 8e9626f..0dd4c57 100644
+--- a/crates/meow-dns/src/system.rs
++++ b/crates/meow-dns/src/system.rs
+@@ -1,7 +1,10 @@
+ use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+ #[cfg(unix)]
+ use std::path::Path;
+-use std::sync::Arc;
++use std::sync::{
++    atomic::{AtomicUsize, Ordering},
++    Arc,
 +};
-+
-+static SERVERS: LazyLock<RwLock<Option<Arc<Vec<SocketAddr>>>>> = LazyLock::new(|| {
-+    RwLock::new(if cfg!(target_os = "android") {
-+        Some(Arc::new(Vec::new()))
-+    } else {
-+        None
-+    })
-+});
-+static GENERATION: AtomicUsize = AtomicUsize::new(0);
-+
-+pub fn update(servers: Vec<SocketAddr>) {
-+    *SERVERS.write().unwrap() = Some(Arc::new(servers));
-+    GENERATION.fetch_add(1, Ordering::AcqRel);
-+    crate::reset_pooled_connections();
-+}
-+pub fn servers() -> Option<Arc<Vec<SocketAddr>>> {
-+    SERVERS.read().unwrap().clone()
-+}
-+pub(crate) fn generation() -> usize {
-+    GENERATION.load(Ordering::Acquire)
-+}
-diff --git a/crates/meow-dns/src/upstream.rs b/crates/meow-dns/src/upstream.rs
-index 78bfc41..e5da51d 100644
---- a/crates/meow-dns/src/upstream.rs
-+++ b/crates/meow-dns/src/upstream.rs
-@@ -8,6 +8,8 @@ use hickory_proto::op::ResponseCode;
- #[derive(Debug, Clone, PartialEq, Eq)]
- #[non_exhaustive]
- pub enum NameServerUrl {
-+    /// Dynamically supplied physical-network DNS servers.
-+    System,
-     Udp {
-         addr: HostOrIp,
-         port: u16,
-@@ -95,6 +97,7 @@ impl fmt::Display for HostOrIp {
- impl fmt::Display for NameServerUrl {
-     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-         match self {
-+            NameServerUrl::System => f.write_str("system"),
-             NameServerUrl::Udp { addr, port } => write!(f, "udp://{addr}:{port}"),
-             NameServerUrl::Tcp { addr, port } => write!(f, "tcp://{addr}:{port}"),
-             NameServerUrl::Tls { addr, port, sni } => write!(f, "tls://{addr}:{port}#{sni}"),
-@@ -459,7 +462,7 @@ impl NameServerUrl {
-             | NameServerUrl::Tls { addr, .. }
-             | NameServerUrl::Https { addr, .. }
-             | NameServerUrl::Quic { addr, .. } => addr,
--            NameServerUrl::RCode { .. } => return None,
-+            NameServerUrl::RCode { .. } | NameServerUrl::System => return None,
-         };
-         match addr {
-             HostOrIp::Host(h) => Some(h.as_str()),
-@@ -471,7 +474,10 @@ impl NameServerUrl {
-     pub fn is_plain(&self) -> bool {
-         matches!(
-             self,
--            NameServerUrl::Udp { .. } | NameServerUrl::Tcp { .. } | NameServerUrl::RCode { .. }
-+            NameServerUrl::System
-+                | NameServerUrl::Udp { .. }
-+                | NameServerUrl::Tcp { .. }
-+                | NameServerUrl::RCode { .. }
-         )
-     }
+ use std::time::{Duration, Instant};
 
-@@ -491,6 +497,10 @@ impl NameServerUrl {
-             return Err(NameServerParseError::EmptyInput);
-         }
+ use parking_lot::RwLock;
+@@ -41,6 +44,7 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
+ const TUN_GUARD_BACKUP: &str = "/etc/resolv.conf.meow-backup";
 
-+        if s == "system" || s == "system://" {
-+            return Ok(Self::System);
-+        }
+ static HOST: RwLock<Option<ServerList>> = RwLock::new(None);
++static HOST_GENERATION: AtomicUsize = AtomicUsize::new(0);
+ static TUN_GUARD_EXCLUSIONS: RwLock<(u64, Vec<IpAddr>)> = RwLock::new((0, Vec::new()));
+ static PLATFORM: tokio::sync::Mutex<Option<PlatformCacheEntry>> =
+     tokio::sync::Mutex::const_new(None);
+@@ -62,11 +66,21 @@ impl Drop for RestoreHostServers {
+ ///
+ /// `None` (the default) uses platform discovery. An explicit empty list
+ /// disables discovery and makes `system` unavailable. Existing exchanges
+-/// retain their server-list snapshot. Embedders that retain a resolver can
+-/// clear its answer cache at the same network-change boundary, or publish a
+-/// fresh resolver so exchanges from the old network cannot refill the cache.
++/// retain their server-list snapshot, but exchanges overlapping an update
++/// discard their result. The resolver invalidates cached DNS answers on access.
+ pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
+-    *HOST.write() = servers.map(Arc::from);
++    let mut host = HOST.write();
++    *host = servers.map(Arc::from);
++    HOST_GENERATION.fetch_add(1, Ordering::AcqRel);
++}
 +
-         // Split off #fragment before any URL parsing — the fragment is NOT a
-         // standard URL anchor in this context; it carries the SNI override.
-         let (s_no_frag, fragment) = match s.find('#') {
++/// Return the embedder's current snapshot, including an explicit empty list.
++pub fn system_nameserver_override() -> Option<Arc<[SocketAddr]>> {
++    HOST.read().clone()
++}
++
++pub(crate) fn host_generation() -> usize {
++    HOST_GENERATION.load(Ordering::Acquire)
+ }
+
+ /// Publish the DNS IP addresses currently injected by meow's TUN DNS guard

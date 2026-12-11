@@ -396,7 +396,7 @@ fn system_dns_switches_family_clears_cache_and_survives_reload() {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().to_str().unwrap();
     let config = b"log-level: silent\nlogbook: {enable: false}\ndns:\n  enable: true\n  nameserver: [system]\n  default-nameserver: [system]\n  proxy-server-nameserver: [system]\n  nameserver-policy: {'+.policy.test': system}\nrules: ['MATCH,DIRECT']\n";
-    meow_dns::system_dns::update(vec![first.address]);
+    meow_dns::update_system_nameservers(Some(vec![first.address]));
     crate::engine::start(home, home, config, None).unwrap();
     let lookup = |host| {
         crate::get_runtime().block_on(async {
@@ -411,7 +411,7 @@ fn system_dns_switches_family_clears_cache_and_survives_reload() {
     let initial = first.count.load(Ordering::Relaxed);
     assert_eq!(lookup("cache.test"), Some("192.0.2.10".parse().unwrap()));
     assert_eq!(first.count.load(Ordering::Relaxed), initial);
-    meow_dns::system_dns::update(vec![second.address]);
+    meow_dns::update_system_nameservers(Some(vec![second.address]));
     assert_eq!(lookup("cache.test"), Some("192.0.2.20".parse().unwrap()));
     assert_eq!(
         lookup("node.policy.test"),
@@ -429,7 +429,7 @@ fn system_dns_switches_family_clears_cache_and_survives_reload() {
         lookup("after-reload.test"),
         Some("192.0.2.20".parse().unwrap())
     );
-    meow_dns::system_dns::update(vec![]);
+    meow_dns::update_system_nameservers(Some(vec![]));
     assert_eq!(lookup("cache.test"), None);
     assert_eq!(first.count.load(Ordering::Relaxed), initial);
     crate::engine::stop();

@@ -135,7 +135,7 @@ def apply(repo, plan):
         if package['version'] != pin['version']:
             raise ValueError('meow release tag and workspace version disagree')
         channel = tomllib.loads((upstream / 'rust-toolchain.toml').read_text())['toolchain']['channel']
-        replace_setting(rust / 'Cargo.toml', 'version', pin['version'] + '-android.1')
+        replace_setting(rust / 'Cargo.toml', 'version', pin['version'])
         replace_setting(rust / 'Cargo.toml', 'rust-version', package['rust-version'])
         replace_setting(rust / 'rust-toolchain.toml', 'channel', channel)
 

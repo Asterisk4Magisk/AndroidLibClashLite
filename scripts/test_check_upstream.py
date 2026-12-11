@@ -102,7 +102,7 @@ class UpdateTests(unittest.TestCase):
         pin = json.loads((self.repo / 'rust/upstream.json').read_text())
         self.assertEqual((pin['version'], pin['revision']), ('0.28.0', 'c' * 40))
         package = tomllib.loads((self.repo / 'rust/Cargo.toml').read_text())['package']
-        self.assertEqual((package['version'], package['rust-version']), ('0.28.0-android.1', '1.90'))
+        self.assertEqual((package['version'], package['rust-version']), ('0.28.0', '1.90'))
         toolchain = tomllib.loads((self.repo / 'rust/rust-toolchain.toml').read_text())['toolchain']
         self.assertEqual(toolchain, {'channel': '1.99.0', 'components': ['rustfmt']})
 

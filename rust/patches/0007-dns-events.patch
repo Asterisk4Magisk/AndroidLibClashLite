@@ -1,8 +1,8 @@
 diff --git a/crates/meow-dns/src/client.rs b/crates/meow-dns/src/client.rs
-index c4d0969..7a3c5fe 100644
+index d516f07..7f6d02c 100644
 --- a/crates/meow-dns/src/client.rs
 +++ b/crates/meow-dns/src/client.rs
-@@ -691,6 +691,16 @@ pub(crate) struct FamilySet {
+@@ -786,6 +786,16 @@ pub(crate) struct FamilySet {
      pub(crate) v4: Option<FamilyAnswer>,
      pub(crate) v6: Option<FamilyAnswer>,
      pub(crate) source: String,
@@ -19,7 +19,7 @@ index c4d0969..7a3c5fe 100644
  }
 
  enum Transport {
-@@ -1193,8 +1203,76 @@ impl DnsClient {
+@@ -1291,8 +1301,76 @@ impl DnsClient {
      }
 
      /// Human-readable upstream identifier for API/UI surfaces.
@@ -97,7 +97,7 @@ index c4d0969..7a3c5fe 100644
              label.to_string()
          } else {
              match &self.transport {
-@@ -1244,15 +1322,7 @@ impl DnsClient {
+@@ -1344,15 +1422,7 @@ impl DnsClient {
                      addr, sni, path, ..
                  } => doh_label(addr, sni, path),
              }
@@ -113,7 +113,7 @@ index c4d0969..7a3c5fe 100644
      }
 
      /// Send a query for `(name, record_type)` and return the parsed response
-@@ -1428,7 +1498,12 @@ impl DnsClient {
+@@ -1534,7 +1604,12 @@ impl DnsClient {
          } else {
              (None, Some(answer))
          };
@@ -127,7 +127,7 @@ index c4d0969..7a3c5fe 100644
      }
 
      async fn lookup_ip_with_ipv6_inner(
-@@ -2653,6 +2728,7 @@ fn family_set_from_ip_lookup(result: &IpLookupResult, source: String) -> FamilyS
+@@ -2890,6 +2965,7 @@ fn family_set_from_ip_lookup(result: &IpLookupResult, source: String) -> FamilyS
          v4: result.v4.clone(),
          v6: result.v6.clone(),
          source,
@@ -492,7 +492,7 @@ index 0000000..eaf5760
 +    OUTBOUND_UID.try_with(|uid| *uid).ok()
 +}
 diff --git a/crates/meow-dns/src/lib.rs b/crates/meow-dns/src/lib.rs
-index d78e554..ec97fa3 100644
+index 7943c85..7b35b7e 100644
 --- a/crates/meow-dns/src/lib.rs
 +++ b/crates/meow-dns/src/lib.rs
 @@ -6,6 +6,7 @@
@@ -504,10 +504,10 @@ index d78e554..ec97fa3 100644
  pub mod host_resolver_hook;
  pub mod resolver;
 diff --git a/crates/meow-dns/src/resolver.rs b/crates/meow-dns/src/resolver.rs
-index 137a17b..1c69084 100644
+index 5cded04..8712619 100644
 --- a/crates/meow-dns/src/resolver.rs
 +++ b/crates/meow-dns/src/resolver.rs
-@@ -654,7 +654,7 @@ async fn query_pool_set(
+@@ -819,7 +819,7 @@ async fn query_pool_set(
                  started.elapsed().as_millis()
              );
              // A positive answer always wins, regardless of grace state.
@@ -516,7 +516,7 @@ index 137a17b..1c69084 100644
          }
          conn_note!(
              Dns,
-@@ -671,7 +671,7 @@ async fn query_pool_set(
+@@ -836,7 +836,7 @@ async fn query_pool_set(
              // failure used to leave the timer unset, and a later
              // definitive negative could then never enter this branch —
              // the tier would wait out every upstream's full timeout).
@@ -525,7 +525,7 @@ index 137a17b..1c69084 100644
              negative_deadline = Some(tokio::time::Instant::now() + NEGATIVE_GRACE_PERIOD);
          } else if definitive
              && !negative
-@@ -681,7 +681,7 @@ async fn query_pool_set(
+@@ -846,7 +846,7 @@ async fn query_pool_set(
              // A definitive negative strictly improves on a partial failure
              // kept as the last-resort answer. First-wins still applies
              // between two answers of equal quality.
@@ -534,7 +534,7 @@ index 137a17b..1c69084 100644
          }
      }
      (negative, upstream_err)
-@@ -803,12 +803,24 @@ async fn query_pool_generic(
+@@ -1008,12 +1008,24 @@ async fn query_pool_generic(
      name: &Name,
      record_type: RecordType,
  ) -> Option<Message> {
@@ -563,7 +563,7 @@ index 137a17b..1c69084 100644
              tokio::pin!(f1);
              tokio::pin!(f2);
              tokio::select! {
-@@ -819,13 +831,16 @@ async fn query_pool_generic(
+@@ -1030,13 +1042,16 @@ async fn query_pool_generic(
          _ => {
              let futs: Vec<_> = clients
                  .iter()
@@ -585,7 +585,7 @@ index 137a17b..1c69084 100644
  }
 
  impl Resolver {
-@@ -1604,6 +1619,7 @@ impl Resolver {
+@@ -2082,6 +2097,7 @@ impl Resolver {
          if self.mode == DnsMode::FakeIp {
              if let Some(pool) = &self.fakeip_v4 {
                  if !self.skipper_bypasses(host) {
@@ -593,7 +593,7 @@ index 137a17b..1c69084 100644
                      return LocalLookup::Decided(AddressLookupResult::Answer(
                          pool.lookup(host),
                          self.fakeip_ttl,
-@@ -1612,6 +1628,7 @@ impl Resolver {
+@@ -2090,6 +2106,7 @@ impl Resolver {
              }
          }
          if let Some(hit) = self.fresh_family_hit(host, QueryFamilies::IPV4) {
@@ -601,7 +601,7 @@ index 137a17b..1c69084 100644
              return LocalLookup::Decided(hit);
          }
          LocalLookup::Upstream(host)
-@@ -1671,6 +1688,7 @@ impl Resolver {
+@@ -2169,6 +2186,7 @@ impl Resolver {
          if self.mode == DnsMode::FakeIp {
              if let Some(pool) = &self.fakeip_v6 {
                  if !self.skipper_bypasses(host) {
@@ -609,7 +609,7 @@ index 137a17b..1c69084 100644
                      return LocalLookup::Decided(AddressLookupResult::Answer(
                          pool.lookup(host),
                          self.fakeip_ttl,
-@@ -1678,10 +1696,12 @@ impl Resolver {
+@@ -2176,10 +2194,12 @@ impl Resolver {
                  }
              } else if self.fakeip_v4.is_some() && !self.skipper_bypasses(host) {
                  // v4-only fake-ip config: suppress AAAA so clients fall back.
@@ -622,29 +622,19 @@ index 137a17b..1c69084 100644
              return LocalLookup::Decided(hit);
          }
          LocalLookup::Upstream(host)
-@@ -1734,6 +1754,9 @@ impl Resolver {
-             } else {
-                 &cached.v6
-             };
-+            if !matches!(hit, FamilyCacheHit::Miss) {
-+                crate::events::source("cache");
-+            }
-             match hit {
-                 FamilyCacheHit::Answer(ips, ttl) => {
-                     return AddressLookupResult::Answer(ips[0], *ttl);
-@@ -1761,6 +1784,9 @@ impl Resolver {
-                 } else {
-                     &cached.v6
-                 };
-+                if !matches!(hit, FamilyCacheHit::Miss) {
-+                    crate::events::source("cache");
-+                }
-                 return match hit {
-                     FamilyCacheHit::Answer(ips, ttl) => AddressLookupResult::Answer(ips[0], *ttl),
-                     FamilyCacheHit::NoData => AddressLookupResult::NoData,
-@@ -1770,6 +1796,9 @@ impl Resolver {
+@@ -2214,6 +2234,9 @@ impl Resolver {
+         } else {
+             &cached.v6
+         };
++        if !matches!(hit, FamilyCacheHit::Miss) {
++            crate::events::source("cache");
++        }
+         match hit {
+             FamilyCacheHit::Answer(ips, ttl) => Some(AddressLookupResult::Answer(ips[0], *ttl)),
+             FamilyCacheHit::NoData => Some(AddressLookupResult::NoData),
+@@ -2270,6 +2293,9 @@ impl Resolver {
+                 return AddressLookupResult::Failed;
              }
-             return AddressLookupResult::Failed;
          };
 +        if let Some(client) = set.event_client.as_ref() {
 +            crate::events::set_client(&client.0);
@@ -653,17 +643,27 @@ index 137a17b..1c69084 100644
              &set.v4
          } else {
 diff --git a/crates/meow-dns/src/server.rs b/crates/meow-dns/src/server.rs
-index f4cd9b8..6c8c28e 100644
+index 68fb166..af59d9f 100644
 --- a/crates/meow-dns/src/server.rs
 +++ b/crates/meow-dns/src/server.rs
-@@ -233,6 +233,73 @@ impl DnsServer {
-         data: &[u8],
+@@ -238,7 +238,7 @@ impl DnsServer {
          resolver: &Resolver,
          charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+-        Self::handle_query_inner(data, resolver, charge).await
 +        Self::observe_query(data, resolver, crate::events::QueryUid::Known(None), None, charge).await
-+    }
-+
+     }
+
+     /// [`Self::handle_query_charged`] plus UDP payload fitting. Kept
+@@ -250,10 +250,69 @@ impl DnsServer {
+         resolver: &Resolver,
+         charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+-        let response = Self::handle_query_inner(data, resolver, charge).await?;
++        let response = Self::handle_query_charged(data, resolver, charge).await?;
+         Ok(fit_udp_response_wire(data, response))
+     }
+
 +    pub async fn handle_query_with_timeout(
 +        data: &[u8],
 +        resolver: &Resolver,
@@ -723,22 +723,18 @@ index f4cd9b8..6c8c28e 100644
 +            .await
 +    }
 +
-+    async fn handle_query_inner(
-+        data: &[u8],
-+        resolver: &Resolver,
-+        charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-         // Minimal DNS parsing: extract the query name and type
-         if data.len() < 12 {
-@@ -336,6 +403,7 @@ impl DnsServer {
+     async fn handle_query_inner(
+         data: &[u8],
+         resolver: &Resolver,
+@@ -368,6 +427,7 @@ impl DnsServer {
          // rather than NXDOMAIN — clients may retry on NXDOMAIN but not on an
          // empty-answer NOERROR response.
-         if let Some(all_ips) = resolver.lookup_hosts_all(&domain) {
+         if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
 +            crate::events::source("hosts");
              // When IPv6 is disabled, an AAAA query for a hosts entry that
              // *does* have a v6 address still returns that address — the
              // hosts file is an explicit user override that takes priority
-@@ -380,6 +448,7 @@ impl DnsServer {
+@@ -413,6 +473,7 @@ impl DnsServer {
          // filtered anyway. This comes *after* the hosts check so a hosts
          // override for the disabled family is still honored.
          if qtype == 28 && !resolver.ipv6_enabled() {
@@ -746,7 +742,7 @@ index f4cd9b8..6c8c28e 100644
              return Ok(Self::build_noerror_empty(id, data, flags, question_len));
          }
 
-@@ -431,6 +500,26 @@ impl DnsServer {
+@@ -486,6 +547,26 @@ impl DnsServer {
      /// `pub` for the TUN dns-hijack path (`meow-listener`), which answers
      /// locally-decidable queries inline instead of spending a task spawn.
      pub fn try_answer_local(data: &[u8], resolver: &Resolver) -> LocalAnswer {
@@ -773,7 +769,7 @@ index f4cd9b8..6c8c28e 100644
          if data.len() < 12 {
              return LocalAnswer::Drop; // handle_query errs — silently dropped
          }
-@@ -523,6 +612,7 @@ impl DnsServer {
+@@ -600,6 +681,7 @@ impl DnsServer {
                  } else {
                      all_ips.iter().find(|ip| ip.is_ipv6()).copied()
                  };
@@ -781,7 +777,7 @@ index f4cd9b8..6c8c28e 100644
                  LocalAnswer::Answer(match ip {
                      // The hook's `(domain, addr, ttl)` is captured for the
                      // caller to run off the loop — the response bytes are
-@@ -552,6 +642,7 @@ impl DnsServer {
+@@ -629,6 +711,7 @@ impl DnsServer {
                      )),
                  })
              } else if qtype == 28 && !resolver.ipv6_enabled() {

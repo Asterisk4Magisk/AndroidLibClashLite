@@ -28,6 +28,7 @@ pub fn supported(spec: &ListenerSpec) -> Option<&'static str> {
         ListenerSpec::WireGuard(_) => Some("WireGuard inbound"),
         ListenerSpec::Tun(_) => Some("named TUN inbound"),
         ListenerSpec::Anytls(_) => Some("AnyTLS inbound"),
+        ListenerSpec::Vless(_) => Some("VLESS inbound"),
     }
 }
 
@@ -50,9 +51,10 @@ pub async fn start(
         ..
     } = &listener.spec
     {
-        // Separate v4/v6 sockets preserve the actual address family in UDP
-        // ancillary data and in transparent reply sockets.
-        let addresses = if ip == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) {
+        // Keep separate TCP sockets. Upstream prepares both UDP families
+        // when the IPv6 wildcard listener is enabled.
+        let dual_stack = ip == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+        let addresses = if dual_stack {
             vec![IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), ip]
         } else {
             vec![ip]
@@ -73,7 +75,10 @@ pub async fn start(
             .with_tcp_keepalive(keepalive)
             .with_firewall(false)
             .with_transparent(true)
-            .with_udp(*udp, std::time::Duration::from_secs(*udp_timeout))
+            .with_udp(
+                *udp && (!dual_stack || ip.is_ipv6()),
+                std::time::Duration::from_secs(*udp_timeout),
+            )
             .prepare(bound)
             .await
             .map_err(|e| anyhow::anyhow!("TPROXY prepare: {e}"))?;

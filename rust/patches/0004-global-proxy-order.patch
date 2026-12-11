@@ -1,8 +1,8 @@
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index b17bab8..5e0e3f2 100644
+index 638ff1f..7a14d89 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -3771,72 +3771,48 @@ fn build_proxy_layer(
+@@ -4548,72 +4548,48 @@ fn build_proxy_layer(
          ));
      }
 
@@ -68,11 +68,7 @@ index b17bab8..5e0e3f2 100644
 -        if let Some(position) = default_position {
 -            let name = all_proxy_names.remove(position);
 -            all_proxy_names.insert(0, name);
-+        let primary = primary_global_target(raw, &proxies);
-+        let mut global = meow_proxy::SelectorGroup::new("GLOBAL", all_proxies);
-+        if let Some(primary) = primary {
-+            global = global.with_default(primary);
-         }
+-        }
 -        let global_config = raw::RawProxyGroup {
 -            name: "GLOBAL".to_string(),
 -            group_type: "select".to_string(),
@@ -94,6 +90,11 @@ index b17bab8..5e0e3f2 100644
 -                );
 -            }
 -            Err(e) => warn!("Failed to create GLOBAL selector: {}", e),
++        let primary = primary_global_target(raw, &proxies);
++        let mut global = meow_proxy::SelectorGroup::new("GLOBAL", all_proxies);
++        if let Some(primary) = primary {
++            global = global.with_default(primary);
++        }
 +        if let Some(store) = selection {
 +            global = global.with_store(store.clone());
          }
@@ -106,7 +107,7 @@ index b17bab8..5e0e3f2 100644
      // Whether `GLOBAL` is the auto-created all-registry selector or a declared
      // group changes what a `dialer-proxy: GLOBAL` edge can reach.
 diff --git a/crates/meow-config/tests/config_persistence_test.rs b/crates/meow-config/tests/config_persistence_test.rs
-index 67c1a38..33b9c2a 100644
+index 19ea40a..a3a92c9 100644
 --- a/crates/meow-config/tests/config_persistence_test.rs
 +++ b/crates/meow-config/tests/config_persistence_test.rs
 @@ -349,12 +349,17 @@ rules:
@@ -134,7 +135,7 @@ index 67c1a38..33b9c2a 100644
 
  /// Issue #533: the match-loop signal adapters register as real built-ins,
 diff --git a/crates/meow-proxy/src/group/selector.rs b/crates/meow-proxy/src/group/selector.rs
-index 327d879..30168bb 100644
+index c2b5c30..cba8100 100644
 --- a/crates/meow-proxy/src/group/selector.rs
 +++ b/crates/meow-proxy/src/group/selector.rs
 @@ -12,7 +12,9 @@ pub struct SelectorGroup {

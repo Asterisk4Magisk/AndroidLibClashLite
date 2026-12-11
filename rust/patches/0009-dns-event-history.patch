@@ -1,5 +1,5 @@
 diff --git a/crates/meow-dns/src/events.rs b/crates/meow-dns/src/events.rs
-index 84ebe94..bb1fba2 100644
+index 84ebe94..addabc8 100644
 --- a/crates/meow-dns/src/events.rs
 +++ b/crates/meow-dns/src/events.rs
 @@ -6,12 +6,14 @@ use hickory_proto::{
@@ -390,10 +390,10 @@ index 84ebe94..bb1fba2 100644
                  .collect()
          }),
 diff --git a/crates/meow-dns/src/server.rs b/crates/meow-dns/src/server.rs
-index bb2878c..b674841 100644
+index c3ce8a8..2a6e1f1 100644
 --- a/crates/meow-dns/src/server.rs
 +++ b/crates/meow-dns/src/server.rs
-@@ -234,7 +234,14 @@ impl DnsServer {
+@@ -238,7 +238,14 @@ impl DnsServer {
          resolver: &Resolver,
          charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
      ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
@@ -408,8 +408,8 @@ index bb2878c..b674841 100644
 +        .await
      }
 
-     pub async fn handle_query_with_deadline(
-@@ -264,10 +271,12 @@ impl DnsServer {
+     /// [`Self::handle_query_charged`] plus UDP payload fitting. Kept
+@@ -281,10 +288,12 @@ impl DnsServer {
              return handle().await;
          };
          let uid = match uid {
@@ -424,7 +424,7 @@ index bb2878c..b674841 100644
              .scope(Default::default(), async {
                  let result = handle().await;
                  let timed_out = result
-@@ -329,6 +338,7 @@ impl DnsServer {
+@@ -346,6 +355,7 @@ impl DnsServer {
              );
              e
          })?;
@@ -432,7 +432,7 @@ index bb2878c..b674841 100644
          debug!(
              "DNS query: id={id:#06x} flags={flags:#06x} arcount={arcount} domain={domain} qtype={qtype}"
          );
-@@ -487,13 +497,13 @@ impl DnsServer {
+@@ -534,13 +544,13 @@ impl DnsServer {
          let Some(observation) = crate::events::begin() else {
              return Self::try_answer_local_inner(data, resolver);
          };
@@ -448,7 +448,7 @@ index bb2878c..b674841 100644
                      crate::events::QueryUid::Known(crate::events::outbound_uid()),
                      false,
                  );
-@@ -681,6 +691,7 @@ impl DnsServer {
+@@ -755,6 +765,7 @@ impl DnsServer {
          // Observability parity with handle_query's per-query debug log —
          // the inline path would otherwise drop the most common query class.
          if let LocalAnswer::Answer(_) = &outcome {
@@ -456,7 +456,7 @@ index bb2878c..b674841 100644
              debug!("DNS query: id={id:#06x} domain={domain} qtype={qtype} answered locally");
          }
          outcome
-@@ -1686,6 +1697,28 @@ pub async fn serve_dns_outbound_stream<S: AsyncRead + AsyncWrite + Unpin>(
+@@ -1758,6 +1769,28 @@ pub async fn serve_dns_outbound_stream<S: AsyncRead + AsyncWrite + Unpin>(
      }
  }
 

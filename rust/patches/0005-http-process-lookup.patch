@@ -1,15 +1,42 @@
+diff --git a/crates/meow-listener/src/http_proxy.rs b/crates/meow-listener/src/http_proxy.rs
+index 5f430f4..9dde533 100644
+--- a/crates/meow-listener/src/http_proxy.rs
++++ b/crates/meow-listener/src/http_proxy.rs
+@@ -230,6 +230,8 @@ async fn handle_http_inner(
+         // 200 OK (RFC 7230 forbids this but real clients do it); the shared
+         // path re-emits them to the remote before the bidirectional copy.
+         let inner = tunnel.inner();
++        crate::process::enrich_tcp_process(tunnel, &mut metadata, src_addr, stream.local_addr()?)
++            .await;
+         route_inbound_tcp(inner, stream, metadata, &leftover).await;
+     } else {
+         // Plain HTTP proxy (GET/POST/etc via proxy)
+@@ -308,6 +310,8 @@ async fn handle_http_inner(
+         debug!("HTTP {} to {}:{}", method, host, port);
+
+         let inner = tunnel.inner();
++        crate::process::enrich_tcp_process(tunnel, &mut metadata, src_addr, stream.local_addr()?)
++            .await;
+         if matches!(
+             inner.pre_handle_metadata(&mut metadata),
+             meow_tunnel::PreHandleVerdict::Drop
+diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
+index d55b658..262b781 100644
 --- a/crates/meow-listener/src/lib.rs
 +++ b/crates/meow-listener/src/lib.rs
-@@ -4,6 +4,9 @@
- //! inbound (feature `listener-tun`).
- 
+@@ -7,6 +7,9 @@
+
  pub mod sniffer;
-+
+
 +#[cfg(feature = "listener-http")]
 +pub mod process;
- 
- // Inbound-socket TCP keepalive applied at accept time — compiled only when
++
+ // Inbound-socket TCP posture applied at accept time — compiled only when
  // at least one TCP listener that calls it is enabled (a listener-less
+ // build would otherwise trip dead-code lints on it).
+diff --git a/crates/meow-listener/src/process.rs b/crates/meow-listener/src/process.rs
+new file mode 100644
+index 0000000..a055a21
 --- /dev/null
 +++ b/crates/meow-listener/src/process.rs
 @@ -0,0 +1,35 @@
@@ -48,23 +75,3 @@
 +        metadata.uid = info.uid;
 +    }
 +}
---- a/crates/meow-listener/src/http_proxy.rs
-+++ b/crates/meow-listener/src/http_proxy.rs
-@@ -210,6 +210,8 @@
-         // 200 OK (RFC 7230 forbids this but real clients do it); the shared
-         // path re-emits them to the remote before the bidirectional copy.
-         let inner = tunnel.inner();
-+        crate::process::enrich_tcp_process(tunnel, &mut metadata, src_addr, stream.local_addr()?)
-+            .await;
-         route_inbound_tcp(inner, stream, metadata, &leftover).await;
-     } else {
-         // Plain HTTP proxy (GET/POST/etc via proxy)
-@@ -266,6 +268,8 @@
-         debug!("HTTP {} to {}:{}", method, host, port);
- 
-         let inner = tunnel.inner();
-+        crate::process::enrich_tcp_process(tunnel, &mut metadata, src_addr, stream.local_addr()?)
-+            .await;
-         if matches!(
-             inner.pre_handle_metadata(&mut metadata),
-             meow_tunnel::PreHandleVerdict::Drop

@@ -335,11 +335,11 @@ index eaf5760..84ebe94 100644
 
  fn record_data(data: &RData) -> String {
 diff --git a/crates/meow-dns/src/server.rs b/crates/meow-dns/src/server.rs
-index 6c8c28e..bb2878c 100644
+index af59d9f..c3ce8a8 100644
 --- a/crates/meow-dns/src/server.rs
 +++ b/crates/meow-dns/src/server.rs
-@@ -237,21 +237,6 @@ impl DnsServer {
-         Self::observe_query(data, resolver, crate::events::QueryUid::Known(None), None, charge).await
+@@ -254,21 +254,6 @@ impl DnsServer {
+         Ok(fit_udp_response_wire(data, response))
      }
 
 -    pub async fn handle_query_with_timeout(
@@ -360,7 +360,7 @@ index 6c8c28e..bb2878c 100644
      pub async fn handle_query_with_deadline(
          data: &[u8],
          resolver: &Resolver,
-@@ -275,14 +260,13 @@ impl DnsServer {
+@@ -292,14 +277,13 @@ impl DnsServer {
                  None => query.await,
              }
          };
@@ -377,7 +377,7 @@ index 6c8c28e..bb2878c 100644
          crate::events::ORIGIN
              .scope(Default::default(), async {
                  let result = handle().await;
-@@ -290,7 +274,7 @@ impl DnsServer {
+@@ -307,7 +291,7 @@ impl DnsServer {
                      .as_ref()
                      .err()
                      .is_some_and(|err| err.is::<tokio::time::error::Elapsed>());
@@ -386,7 +386,7 @@ index 6c8c28e..bb2878c 100644
                  result
              })
              .await
-@@ -500,15 +484,14 @@ impl DnsServer {
+@@ -547,15 +531,14 @@ impl DnsServer {
      /// `pub` for the TUN dns-hijack path (`meow-listener`), which answers
      /// locally-decidable queries inline instead of spending a task spawn.
      pub fn try_answer_local(data: &[u8], resolver: &Resolver) -> LocalAnswer {

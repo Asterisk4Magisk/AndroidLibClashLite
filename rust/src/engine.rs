@@ -282,6 +282,7 @@ async fn start_config(
         ntp_reconcile: None,
         ui_storage: Default::default(),
         cors: config.api.cors,
+        listener_gate: None,
     });
     let autoswitch = crate::autoswitch::Service::new(app.tunnel.clone());
     let (probe_runtime, _) =
@@ -380,12 +381,12 @@ pub fn reload(
         .transpose()?;
     #[cfg(unix)]
     let tun = crate::tun2socks::retain_for_reload()?;
-    let servers = meow_dns::system_dns::servers();
+    let servers = meow_dns::system_nameserver_override();
     let service = SESSION.lock().as_ref().map(|s| s.autoswitch.clone());
     let reload_state = service.map(|s| crate::get_runtime().block_on(s.suspend_for_reload()));
     let mut launch = |home: &str, base: &str, bytes: &[u8], path| -> Result<()> {
         if let Some(servers) = &servers {
-            meow_dns::system_dns::update(servers.as_ref().clone());
+            meow_dns::update_system_nameservers(Some(servers.to_vec()));
         }
         protect()?;
         start_inner(home, base, bytes, path, reload_state.clone())?;
@@ -429,7 +430,7 @@ pub fn stop() {
     crate::drop_runtime();
     meow_common::clear_host_resolver();
     crate::platform::clear();
-    meow_dns::system_dns::update(Vec::new());
+    meow_dns::update_system_nameservers(Some(Vec::new()));
 }
 
 pub fn request(method: &str, path: &str, body: &str) -> Result<String> {

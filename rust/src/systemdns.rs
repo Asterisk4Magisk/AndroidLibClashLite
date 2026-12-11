@@ -66,7 +66,7 @@ pub fn notify(csv: &str) -> Result<()> {
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
         .collect();
-    meow_dns::system_dns::update(validate(&values)?);
+    meow_dns::update_system_nameservers(Some(validate(&values)?));
     Ok(())
 }
 
@@ -217,7 +217,7 @@ pub mod root {
                     return Err(e.context("system DNS initial snapshot"));
                 }
             };
-            meow_dns::system_dns::update(initial.clone());
+            meow_dns::update_system_nameservers(Some(initial.clone()));
             reader.get_ref().set_read_timeout(None)?;
             let stopping = Arc::new(AtomicBool::new(false));
             let failed = Arc::new(AtomicBool::new(false));
@@ -229,12 +229,12 @@ pub mod root {
                         Ok(next) => {
                             if next != previous {
                                 previous = next.clone();
-                                meow_dns::system_dns::update(next);
+                                meow_dns::update_system_nameservers(Some(next));
                             }
                         }
                         Err(e) => {
                             if !stop.load(Ordering::Acquire) {
-                                meow_dns::system_dns::update(Vec::new());
+                                meow_dns::update_system_nameservers(Some(Vec::new()));
                                 fail.store(true, Ordering::Release);
                                 tracing::error!("system DNS channel failed: {e:#}");
                                 unsafe {

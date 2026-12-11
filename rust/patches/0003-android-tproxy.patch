@@ -1,5 +1,5 @@
 diff --git a/crates/meow-common/src/process_lookup.rs b/crates/meow-common/src/process_lookup.rs
-index dbe31a2..b1b7f7e 100644
+index 9e3e63e..5462c7e 100644
 --- a/crates/meow-common/src/process_lookup.rs
 +++ b/crates/meow-common/src/process_lookup.rs
 @@ -22,6 +22,7 @@ use std::sync::OnceLock;
@@ -20,7 +20,7 @@ index dbe31a2..b1b7f7e 100644
  }
 
  #[derive(Debug, Clone, Default)]
-@@ -734,7 +736,16 @@ mod platform {
+@@ -726,7 +728,16 @@ mod platform {
      }
  }
 
@@ -142,10 +142,10 @@ index 0000000..544e0ed
 +    }
 +}
 diff --git a/crates/meow-config/src/internal_http.rs b/crates/meow-config/src/internal_http.rs
-index 655b4f2..63db442 100644
+index 1cc6cd8..cea0259 100644
 --- a/crates/meow-config/src/internal_http.rs
 +++ b/crates/meow-config/src/internal_http.rs
-@@ -29,6 +29,7 @@ use tracing::{debug, warn};
+@@ -32,6 +32,7 @@ use tracing::{debug, warn};
  use url::Url;
 
  const MAX_REDIRECTS: u8 = 5;
@@ -153,7 +153,7 @@ index 655b4f2..63db442 100644
  /// Bounds the proxy dial and the TLS handshake. Without it, a fetch through
  /// an unreachable upstream (e.g. rule-provider load at startup while the
  /// network is down) inherits the adapter's connect behaviour — which for some
-@@ -165,7 +166,16 @@ pub async fn fetch_response(
+@@ -243,7 +244,16 @@ pub async fn fetch_response(
      proxy: Option<&Arc<dyn Proxy>>,
      headers: &[(String, String)],
  ) -> Result<Response> {
@@ -171,7 +171,7 @@ index 655b4f2..63db442 100644
  }
 
  /// [`fetch`] with an opt-in direct fallback, used only by the geodata
-@@ -183,9 +193,15 @@ pub(crate) async fn fetch_or_direct(
+@@ -261,9 +271,15 @@ pub(crate) async fn fetch_or_direct(
      proxy: Option<&Arc<dyn Proxy>>,
      headers: &[(String, String)],
  ) -> Result<Vec<u8>> {
@@ -190,7 +190,7 @@ index 655b4f2..63db442 100644
  }
 
  /// A terminal 2xx response, after redirects.
-@@ -209,27 +225,45 @@ impl Response {
+@@ -287,27 +303,45 @@ impl Response {
      }
  }
 
@@ -239,7 +239,7 @@ index 655b4f2..63db442 100644
                          ![
                              "authorization",
                              "cookie",
-@@ -249,14 +283,27 @@ async fn fetch_capped(
+@@ -327,14 +361,27 @@ async fn fetch_capped(
                  // from silently going direct, and `ProxyDialFailed`
                  // confines the retry to the connect phase — TLS, HTTP
                  // status and body errors keep their loud failure.
@@ -269,7 +269,7 @@ index 655b4f2..63db442 100644
      bail!("too many redirects (> {MAX_REDIRECTS})")
  }
 
-@@ -447,6 +494,22 @@ where
+@@ -538,6 +585,22 @@ where
          .map_err(|_| anyhow!("response read timed out after {READ_TIMEOUT:?}"))?
  }
 
@@ -292,7 +292,7 @@ index 655b4f2..63db442 100644
  async fn read_response_inner(
      reader: &mut (impl AsyncBufRead + Unpin),
      limit: usize,
-@@ -489,6 +552,7 @@ async fn read_response_inner(
+@@ -580,6 +643,7 @@ async fn read_response_inner(
          .code
          .ok_or_else(|| anyhow!("response missing status code"))?;
 
@@ -300,7 +300,7 @@ index 655b4f2..63db442 100644
      if (300..400).contains(&status) {
          for h in resp.headers.iter() {
              if h.name.eq_ignore_ascii_case("location") {
-@@ -846,7 +910,9 @@ mod tests {
+@@ -1064,7 +1128,9 @@ mod tests {
      async fn response_bytes_capped_rejects_oversize_content_length() {
          let url =
              spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nshort").await;
@@ -311,7 +311,7 @@ index 655b4f2..63db442 100644
          assert!(
              err.to_string().contains("exceeds max body size"),
              "unexpected error: {err}"
-@@ -862,7 +928,9 @@ mod tests {
+@@ -1080,7 +1146,9 @@ mod tests {
              b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
          )
          .await;
@@ -322,7 +322,7 @@ index 655b4f2..63db442 100644
          assert!(
              err.to_string().contains("exceeds max body size"),
              "unexpected error: {err}"
-@@ -872,7 +940,9 @@ mod tests {
+@@ -1090,7 +1158,9 @@ mod tests {
      #[tokio::test]
      async fn response_bytes_capped_accepts_body_within_limit() {
          let url = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
@@ -334,10 +334,10 @@ index 655b4f2..63db442 100644
      }
 
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index 11737a4..b17bab8 100644
+index b41bed9..638ff1f 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -494,7 +494,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
+@@ -1178,7 +1178,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
  /// `ListenerSpec::TProxy::firewall` serde default: managed firewall rules
  /// stay on when a persisted spec predates the field (issue #563).
  fn default_tproxy_firewall() -> bool {
@@ -346,7 +346,7 @@ index 11737a4..b17bab8 100644
  }
 
  /// `ListenerSpec::TProxy::udp_timeout` serde default, in seconds — matches
-@@ -7537,18 +7537,19 @@ fn build_named_listeners(
+@@ -9614,18 +9614,18 @@ fn build_named_listeners(
              "tproxy",
              ListenerSpec::TProxy {
                  sni: global_tproxy_sni,
@@ -357,12 +357,12 @@ index 11737a4..b17bab8 100644
 -                // `transparent: true` here.
 -                firewall: true,
 -                udp: false,
-+                // Android supervisors own true TCP/UDP TPROXY rules. Other
-+                // platforms retain upstream's managed TCP-only shorthand.
-+                firewall: !cfg!(target_os = "android"),
++                // Android supervisors own the transparent TCP/UDP rules.
++                firewall: default_tproxy_firewall(),
 +                udp: cfg!(target_os = "android"),
                  udp_timeout: default_udp_timeout_secs(),
-                 transparent: false,
+-                transparent: false,
++                transparent: cfg!(target_os = "android"),
              },
              port,
 -            "127.0.0.1",
@@ -374,38 +374,33 @@ index 11737a4..b17bab8 100644
              global_max_conns,
              None,
              None,
-@@ -7892,6 +7893,7 @@ fn build_named_listeners(
-         // UDP TPROXY is IPv4-only in this release (issue #564): `::` is
-         // dual-stack on Linux and would silently accept v6 datagrams, so
-         // reject it rather than claim partial dual-stack support.
-+        #[cfg(not(target_os = "android"))]
-         if let ListenerSpec::TProxy { udp: true, .. } = spec {
-             let v4 = listen
-                 .parse::<std::net::IpAddr>()
 diff --git a/crates/meow-listener/src/tproxy/mod.rs b/crates/meow-listener/src/tproxy/mod.rs
-index 0829843..32922a0 100644
+index aee48de..fbcb27f 100644
 --- a/crates/meow-listener/src/tproxy/mod.rs
 +++ b/crates/meow-listener/src/tproxy/mod.rs
-@@ -74,7 +74,7 @@ struct Prepared {
-     /// conservative same-port rule (interface enumeration unavailable).
+@@ -62,10 +62,10 @@ pub struct TProxyListener {
+
+ /// Abort the UDP multiplexer if the TCP listener frame exits or is
+ /// cancelled; otherwise the detached spawn would outlive its listener.
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ struct AbortUdpTaskOnDrop(tokio::task::AbortHandle);
+
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ impl Drop for AbortUdpTaskOnDrop {
+     fn drop(&mut self) {
+         self.0.abort();
+@@ -88,7 +88,7 @@ struct Prepared {
      local_addrs: Option<Arc<HashSet<IpAddr>>>,
-     /// Bound `IP_TRANSPARENT` UDP socket (Linux `udp: true` only).
+     /// Bound transparent UDP ingress socket(s) (Linux `udp: true` only).
+     /// The family fan-out is atomic at prepare time.
 -    #[cfg(target_os = "linux")]
 +    #[cfg(any(target_os = "linux", target_os = "android"))]
-     udp_socket: Option<tokio::net::UdpSocket>,
+     udp_ingresses: Option<udp::UdpIngresses>,
  }
 
-@@ -151,8 +151,7 @@ impl TProxyListener {
-     /// REDIRECT: the accepted socket's local address IS the original
-     /// destination, so no `SO_ORIGINAL_DST`/conntrack recovery runs.
-     /// Requires `firewall: false` (meow's managed rules are REDIRECT) and
--    /// a socket bound by [`bind_tcp`] with `transparent` — enforced at
--    /// config-parse and again at [`Self::prepare`]. Call before `prepare`
-+    /// a transparent listener from [`bind_tcp`] or the embedder. Call before `prepare`
-     /// — mutating after prepare discards the prepared artifacts.
-     #[must_use]
-     pub fn with_transparent(mut self, enabled: bool) -> Self {
-@@ -223,7 +222,7 @@ impl TProxyListener {
+@@ -237,7 +237,7 @@ impl TProxyListener {
          // `FirewallGuard::setup` doubles as the unsupported-platform gate —
          // `firewall: false` must not smuggle a dead listener onto a platform
          // where orig-dest recovery cannot work, so keep the gate explicit.
@@ -414,7 +409,7 @@ index 0829843..32922a0 100644
          if !self.firewall {
              return Err("transparent proxy is not supported on this platform".into());
          }
-@@ -266,7 +265,7 @@ impl TProxyListener {
+@@ -280,7 +280,7 @@ impl TProxyListener {
                  // recovery can work — on other platforms the external
                  // gate above refuses too, so don't send users down a
                  // dead end.
@@ -423,82 +418,82 @@ index 0829843..32922a0 100644
                  let e = format!(
                      "{e} — to manage firewall rules externally (no nft/pfctl \
                       required), declare this listener under `listeners:` \
-@@ -281,9 +280,9 @@ impl TProxyListener {
-
-         // #564: opt-in Linux UDP TPROXY datagram path on the same bound
-         // port. Both invariants are re-enforced here even though config
--        // parsing already rejects `udp` + managed firewall and non-IPv4
--        // binds — programmatic constructors get the same contract.
+@@ -300,7 +300,7 @@ impl TProxyListener {
+         // the same contract. Binding is atomic: when `[::]` needs both
+         // families and one fails, the other socket is dropped with the
+         // error return rather than publishing a half-dual-stack listener.
 -        #[cfg(target_os = "linux")]
-+        // parsing already rejects `udp` + managed firewall (and non-IPv4
-+        // binds on Linux) — programmatic constructors get the same contract.
 +        #[cfg(any(target_os = "linux", target_os = "android"))]
-         let udp_socket = if self.udp {
-             let sock = udp::bind_transparent(bound_addr).map_err(
+         let udp_ingresses = if self.udp {
+             let sockets = udp::bind_transparent(bound_addr).map_err(
                  |e| -> Box<dyn std::error::Error + Send + Sync> {
-@@ -298,13 +297,13 @@ impl TProxyListener {
+@@ -315,13 +315,13 @@ impl TProxyListener {
          } else {
              None
          };
 -        #[cfg(not(target_os = "linux"))]
 +        #[cfg(not(any(target_os = "linux", target_os = "android")))]
          if self.udp {
-             return Err("tproxy `udp: true` is Linux-only in this release".into());
+-            return Err("tproxy `udp: true` is Linux-only in this release".into());
++            return Err("tproxy `udp: true` requires Linux or Android".into());
          }
 -        #[cfg(not(target_os = "linux"))]
 +        #[cfg(not(any(target_os = "linux", target_os = "android")))]
          if self.transparent {
 -            return Err("tproxy `transparent: true` (TPROXY) is Linux-only".into());
-+            return Err("tproxy `transparent: true` requires Linux or Android".into());
++            return Err("tproxy `transparent: true` (TPROXY) requires Linux or Android".into());
          }
 
          // Snapshot the host's interface addresses for the self-target
-@@ -318,7 +317,7 @@ impl TProxyListener {
+@@ -335,7 +335,7 @@ impl TProxyListener {
              bound_addr,
              firewall,
              local_addrs,
 -            #[cfg(target_os = "linux")]
 +            #[cfg(any(target_os = "linux", target_os = "android"))]
-             udp_socket,
+             udp_ingresses,
          });
          Ok(self)
-@@ -353,7 +352,7 @@ impl TProxyListener {
+@@ -370,9 +370,9 @@ impl TProxyListener {
          let _firewall = prepared.firewall;
          let local_addrs = prepared.local_addrs;
 
 -        #[cfg(target_os = "linux")]
 +        #[cfg(any(target_os = "linux", target_os = "android"))]
-         if let Some(udp_socket) = prepared.udp_socket {
+         let mut _udp_task = None;
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         if let Some(udp_ingresses) = prepared.udp_ingresses {
              let udp_tunnel = self.tunnel.clone();
              let udp_timeout = self.udp_timeout;
-@@ -1183,7 +1182,7 @@ mod tests {
+@@ -1155,7 +1155,7 @@ mod tests {
      ///
      /// Also pins the startup-log disclosure ("external firewall management")
      /// that the Docker harness greps for (`tests/tproxy-docker/guest-init.sh`).
 -    #[cfg(any(target_os = "linux", target_os = "macos"))]
-+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
      #[test]
      fn run_on_external_firewall_accepts_without_setup() {
          #[derive(Clone)]
-@@ -1266,7 +1265,7 @@ mod tests {
+@@ -1238,7 +1238,7 @@ mod tests {
      /// `prepare(A)` then `run_on(socket bound to B)` must hard-error —
      /// the prepared firewall/UDP artifacts would otherwise silently
      /// target a port nothing accepts on (#641 review follow-up).
 -    #[cfg(any(target_os = "linux", target_os = "macos"))]
-+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
++    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
      #[test]
      fn run_on_rejects_prepared_addr_mismatch() {
          tokio::runtime::Builder::new_current_thread()
-@@ -1308,7 +1307,7 @@ mod tests {
+@@ -1280,7 +1280,7 @@ mod tests {
      /// The inverse contract on platforms without orig-dest recovery:
      /// `firewall: false` must not smuggle a dead listener up — `run_on`
      /// refuses before accepting (issue #563).
 -    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
++    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
      #[tokio::test]
      async fn run_on_external_firewall_errors_on_unsupported_platform() {
          let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
-@@ -1343,7 +1342,7 @@ mod tests {
+@@ -1315,7 +1315,7 @@ mod tests {
      /// listener must fail at startup, never silently degrade to TCP-only.
      /// The positive path (transparent socket + flow dispatch) is exercised
      /// by the Docker suite, which requires a Linux container.
@@ -508,24 +503,10 @@ index 0829843..32922a0 100644
      async fn run_on_udp_rejected_off_linux() {
          let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
 diff --git a/crates/meow-listener/src/tproxy/udp.rs b/crates/meow-listener/src/tproxy/udp.rs
-index 82805d1..efe1881 100644
+index c7744d5..dfb0d3c 100644
 --- a/crates/meow-listener/src/tproxy/udp.rs
 +++ b/crates/meow-listener/src/tproxy/udp.rs
-@@ -1,6 +1,6 @@
- //! UDP TPROXY datagram path for the `tproxy` listener (issue #564).
- //!
--//! Linux-only and opt-in (`listeners[].udp: true`); requires
-+//! Linux/Android and opt-in (`listeners[].udp: true`); requires
- //! `firewall: false` — meow never installs the PREROUTING TPROXY rules,
- //! the matching `ip rule`/`local` route table, or any sysctl. The
- //! deployment contract is in `docs/tproxy-gateway.md`.
-@@ -32,12 +32,12 @@
- //! them is genuinely addressed to that destination).
- //!
- //! Flow machinery (`relay_udp_flow`, queue bounds) is platform-neutral and
--//! unit-tested on every OS; the socket/`recvmsg` layer is `cfg(linux)`.
-+//! unit-tested on every OS; the socket/`recvmsg` layer is `cfg(linux/android)`.
-
+@@ -37,7 +37,7 @@
  /// Per-flow routing/relay machinery — platform-neutral so the unit tests
  /// below exercise it on every OS. In production it is only reachable from
  /// the Linux socket layer.
@@ -534,7 +515,7 @@ index 82805d1..efe1881 100644
  pub(super) mod flow {
      use std::net::SocketAddr;
      use std::sync::atomic::{AtomicUsize, Ordering};
-@@ -297,7 +297,7 @@ pub(super) mod flow {
+@@ -298,7 +298,7 @@ pub(super) mod flow {
      }
  }
 
@@ -543,243 +524,21 @@ index 82805d1..efe1881 100644
  mod linux {
      use super::flow::{self, ReplyMsg, DATAGRAM_BUF, FLOW_QUEUE};
      use meow_common::{Metadata, Network};
-@@ -305,7 +305,7 @@ mod linux {
-     use std::collections::HashMap;
-     use std::io;
-     use std::mem;
--    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-     use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-     use std::sync::atomic::{AtomicUsize, Ordering};
-     use std::sync::Arc;
-@@ -615,18 +615,12 @@ mod linux {
-     /// is visible to the TPROXY socket lookup for packets the deployer
-     /// steers via `--on-port` + fwmark/policy-routing) and
-     /// `IP_RECVORIGDSTADDR` (so each datagram carries its original
--    /// destination in ancillary data). IPv4 only in this release.
-+    /// destination in ancillary data). Android also supports IPv6.
-     ///
-     /// `IP_TRANSPARENT` requires `CAP_NET_ADMIN`/`CAP_NET_RAW` — a failure
-     /// here is the explicit permission diagnostic the issue asks for.
-     pub fn bind_transparent(addr: SocketAddr) -> io::Result<UdpSocket> {
--        let IpAddr::V4(ip) = addr.ip() else {
--            return Err(io::Error::new(
--                io::ErrorKind::InvalidInput,
--                "tproxy udp listener is IPv4-only in this release",
--            ));
--        };
--        let std_sock = transparent_udp_socket(ip, addr.port(), true)?;
-+        let std_sock = transparent_udp_socket(addr, true)?;
-         UdpSocket::from_std(std_sock)
-     }
-
-@@ -636,24 +630,26 @@ mod linux {
-     /// (local service on that address:port) must surface as an error, not
-     /// silently share the endpoint.
-     pub fn bind_reply_socket(orig_dst: SocketAddr) -> io::Result<UdpSocket> {
--        let IpAddr::V4(ip) = orig_dst.ip() else {
--            return Err(io::Error::new(
--                io::ErrorKind::InvalidInput,
--                "tproxy udp reply destination is IPv4-only",
--            ));
--        };
--        let std_sock = transparent_udp_socket(ip, orig_dst.port(), false)?;
-+        let std_sock = transparent_udp_socket(orig_dst, false)?;
-         UdpSocket::from_std(std_sock)
-     }
-
-     fn transparent_udp_socket(
--        ip: Ipv4Addr,
--        port: u16,
-+        addr: SocketAddr,
-         recv_orig_dst: bool,
-     ) -> io::Result<std::net::UdpSocket> {
-+        #[cfg(target_os = "linux")]
-+        if addr.is_ipv6() {
-+            return Err(io::Error::new(
-+                io::ErrorKind::Unsupported,
-+                "UDP TPROXY requires IPv4 on Linux",
-+            ));
-+        }
-         unsafe {
-+            let v4 = addr.is_ipv4();
-+            let family = if v4 { libc::AF_INET } else { libc::AF_INET6 };
-             let fd = libc::socket(
--                libc::AF_INET,
-+                family,
-                 libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                 0,
-             );
-@@ -664,15 +660,28 @@ mod linux {
-             let sock = std::net::UdpSocket::from_raw_fd(fd);
-
-             let one: libc::c_int = 1;
--            let opts: &[libc::c_int] = if recv_orig_dst {
--                &[IP_TRANSPARENT, IP_RECVORIGDSTADDR]
-+            // Keep IPv4 and IPv6 sockets separate; no mapped-address ambiguity.
-+            if !v4
-+                && libc::setsockopt(
-+                    fd,
-+                    libc::SOL_IPV6,
-+                    libc::IPV6_V6ONLY,
-+                    &one as *const _ as *const libc::c_void,
-+                    mem::size_of_val(&one) as _,
-+                ) != 0
-+            {
-+                return Err(io::Error::last_os_error());
-+            }
-+            let options = if v4 {
-+                [IP_TRANSPARENT, IP_RECVORIGDSTADDR]
-             } else {
--                &[IP_TRANSPARENT]
-+                [75, 74]
-             };
-+            let opts = &options[..if recv_orig_dst { 2 } else { 1 }];
-             for &opt in opts {
-                 if libc::setsockopt(
-                     fd,
--                    libc::SOL_IP,
-+                    if v4 { libc::SOL_IP } else { libc::SOL_IPV6 },
-                     opt,
-                     &one as *const _ as *const libc::c_void,
-                     mem::size_of_val(&one) as libc::socklen_t,
-@@ -682,30 +691,41 @@ mod linux {
-                 }
-             }
-
--            let sa = libc::sockaddr_in {
--                sin_family: libc::AF_INET as libc::sa_family_t,
--                sin_port: port.to_be(),
--                sin_addr: libc::in_addr {
--                    s_addr: u32::from_ne_bytes(ip.octets()),
--                },
--                sin_zero: [0; 8],
--            };
--            if libc::bind(
--                fd,
--                &sa as *const _ as *const libc::sockaddr,
--                mem::size_of_val(&sa) as libc::socklen_t,
--            ) != 0
--            {
-+            let (storage, length) = socket_address(addr);
-+            if libc::bind(fd, &storage as *const _ as *const libc::sockaddr, length) != 0 {
-                 return Err(io::Error::last_os_error());
-             }
-             Ok(sock)
-         }
-     }
-
-+    fn socket_address(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
-+        let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-+        let length = match addr {
-+            SocketAddr::V4(addr) => {
-+                let sa = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in) };
-+                sa.sin_family = libc::AF_INET as _;
-+                sa.sin_port = addr.port().to_be();
-+                sa.sin_addr.s_addr = u32::from_ne_bytes(addr.ip().octets());
-+                mem::size_of::<libc::sockaddr_in>()
-+            }
-+            SocketAddr::V6(addr) => {
-+                let sa = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in6) };
-+                sa.sin6_family = libc::AF_INET6 as _;
-+                sa.sin6_port = addr.port().to_be();
-+                sa.sin6_addr.s6_addr = addr.ip().octets();
-+                sa.sin6_scope_id = addr.scope_id();
-+                sa.sin6_flowinfo = addr.flowinfo();
-+                mem::size_of::<libc::sockaddr_in6>()
-+            }
-+        };
-+        (storage, length as _)
-+    }
-+
-     /// Receive one datagram plus its `IP_ORIGDSTADDR` original destination.
-     ///
-     /// Returns `Ok(None)` when the datagram must be dropped: truncation,
--    /// missing/malformed ancillary data, or a non-IPv4 source — never fall
-+    /// missing/malformed ancillary data, or an unsupported address family — never fall
-     /// back to treating the listener address as the destination.
-     async fn recv_dgram(
-         socket: &UdpSocket,
-@@ -740,7 +760,7 @@ mod linux {
-         };
-         // Aligned storage: `CMSG_DATA` yields `&sockaddr_in` below, which
-         // requires 4-byte alignment a `[u8; N]` stack slot doesn't guarantee.
--        let mut cbuf = [0u64; 8]; // 64 bytes, comfortably holds one sockaddr_in cmsg
-+        let mut cbuf = [0u64; 16]; // 128 bytes, holds IPv4/IPv6 original-destination cmsgs
-         let mut msg: libc::msghdr = mem::zeroed();
-         msg.msg_name = (&mut name as *mut libc::sockaddr_storage).cast::<libc::c_void>();
-         msg.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-@@ -763,7 +783,7 @@ mod linux {
-         }
-
-         let Some(client) = sockaddr_in_to_addr(&name, msg.msg_namelen) else {
--            debug!("tproxy UDP: dropping datagram with non-IPv4/short source addr");
-+            debug!("tproxy UDP: dropping datagram with invalid/short source addr");
-             return Ok(None);
-         };
-         // Byte view over the aligned control buffer — no copy.
-@@ -798,7 +818,8 @@ mod linux {
-                 if hdr.cmsg_level == libc::SOL_IP
-                     && hdr.cmsg_type == IP_ORIGDSTADDR
-                     && hdr.cmsg_len >= libc::CMSG_LEN(mem::size_of::<libc::sockaddr_in>() as _) as _
--                    && hdr.cmsg_len <= controllen as _
-+                    && (cmsg as usize - cbuf.as_ptr() as usize) + hdr.cmsg_len as usize
-+                        <= controllen
-                 {
-                     let sa = &*(libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in);
-                     if sa.sin_family as i32 == libc::AF_INET {
-@@ -807,6 +828,16 @@ mod linux {
-                     // Right level/type but wrong family — malformed.
-                     return None;
-                 }
-+                if hdr.cmsg_level == libc::SOL_IPV6
-+                    && hdr.cmsg_type == 74
-+                    && hdr.cmsg_len
-+                        >= libc::CMSG_LEN(mem::size_of::<libc::sockaddr_in6>() as _) as _
-+                    && (cmsg as usize - cbuf.as_ptr() as usize) + hdr.cmsg_len as usize
-+                        <= controllen
-+                {
-+                    let sa = &*(libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6);
-+                    return (sa.sin6_family as i32 == libc::AF_INET6).then(|| sockaddr_to_v6(sa));
-+                }
-                 cmsg = libc::CMSG_NXTHDR(&fake_msghdr(), cmsg);
-             }
-             None
-@@ -817,6 +848,12 @@ mod linux {
-         name: &libc::sockaddr_storage,
-         namelen: libc::socklen_t,
-     ) -> Option<SocketAddr> {
-+        if name.ss_family as i32 == libc::AF_INET6
-+            && namelen as usize >= mem::size_of::<libc::sockaddr_in6>()
-+        {
-+            let sa = unsafe { &*(name as *const _ as *const libc::sockaddr_in6) };
-+            return Some(sockaddr_to_v6(sa));
-+        }
-         if (namelen as usize) < mem::size_of::<libc::sockaddr_in>() {
-             return None;
-         }
-@@ -827,6 +864,15 @@ mod linux {
-         Some(sockaddr_to_v4(sa))
-     }
-
-+    fn sockaddr_to_v6(sa: &libc::sockaddr_in6) -> SocketAddr {
-+        SocketAddr::V6(SocketAddrV6::new(
-+            Ipv6Addr::from(sa.sin6_addr.s6_addr),
-+            u16::from_be(sa.sin6_port),
-+            sa.sin6_flowinfo,
-+            sa.sin6_scope_id,
-+        ))
-+    }
-+
-     fn sockaddr_to_v4(sa: &libc::sockaddr_in) -> SocketAddr {
-         // `s_addr`'s memory bytes are network order: on little-endian hosts
-         // the u32 *value* is octet-reversed, so go through `from_be` (the
-@@ -1219,7 +1265,7 @@ mod linux {
+@@ -2282,7 +2282,7 @@ mod linux {
      }
  }
 
 -#[cfg(target_os = "linux")]
 +#[cfg(any(target_os = "linux", target_os = "android"))]
- pub use linux::{bind_transparent, run_udp};
+ pub(super) use linux::{bind_transparent, run_udp, UdpIngresses};
 
  #[cfg(test)]
+@@ -2408,7 +2408,7 @@ mod tests {
+             })
+         }
+
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(target_os = "linux", target_os = "android"))]
+         pub(super) fn dial_count(&self) -> usize {
+             self.dials.load(Ordering::SeqCst)
+         }
