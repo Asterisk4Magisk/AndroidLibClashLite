@@ -119,13 +119,13 @@ index e7eaf4e..6c703d1 100644
      }
      let carrier = health.carrier(&target).as_deref() == Some(member.name());
 diff --git a/crates/meow-proxy/src/group/urltest.rs b/crates/meow-proxy/src/group/urltest.rs
-index 559c42f..ddf42af 100644
+index 6fde512..69e26d6 100644
 --- a/crates/meow-proxy/src/group/urltest.rs
 +++ b/crates/meow-proxy/src/group/urltest.rs
-@@ -209,12 +209,16 @@ impl UrlTestGroup {
+@@ -226,12 +226,16 @@ impl UrlTestGroup {
 
          if let Some(bp) = best_proxy.as_ref() {
-             if best_delay.saturating_add(self.tolerance) < current_delay || !current_alive {
+             if !current_alive || beats_by_tolerance(best_delay, current_delay, self.tolerance) {
 -                *self.fastest.write() = Some(SmolStr::from(bp.name()));
 +                if !super::read_only_probe() {
 +                    *self.fastest.write() = Some(SmolStr::from(bp.name()));
