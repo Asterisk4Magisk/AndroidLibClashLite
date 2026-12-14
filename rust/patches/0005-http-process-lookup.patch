@@ -1,17 +1,17 @@
 diff --git a/crates/meow-listener/src/http_proxy.rs b/crates/meow-listener/src/http_proxy.rs
-index 5f430f4..9dde533 100644
+index 34db85a..28948db 100644
 --- a/crates/meow-listener/src/http_proxy.rs
 +++ b/crates/meow-listener/src/http_proxy.rs
-@@ -230,6 +230,8 @@ async fn handle_http_inner(
-         // 200 OK (RFC 7230 forbids this but real clients do it); the shared
-         // path re-emits them to the remote before the bidirectional copy.
+@@ -226,6 +226,8 @@ async fn handle_http_inner(
+         }
+
          let inner = tunnel.inner();
 +        crate::process::enrich_tcp_process(tunnel, &mut metadata, src_addr, stream.local_addr()?)
 +            .await;
-         route_inbound_tcp(inner, stream, metadata, &leftover).await;
+         route_inbound_tcp_owned(inner, stream, metadata, &leftover).await;
      } else {
          // Plain HTTP proxy (GET/POST/etc via proxy)
-@@ -308,6 +310,8 @@ async fn handle_http_inner(
+@@ -304,6 +306,8 @@ async fn handle_http_inner(
          debug!("HTTP {} to {}:{}", method, host, port);
 
          let inner = tunnel.inner();
@@ -21,7 +21,7 @@ index 5f430f4..9dde533 100644
              inner.pre_handle_metadata(&mut metadata),
              meow_tunnel::PreHandleVerdict::Drop
 diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
-index d55b658..262b781 100644
+index 8f36f00..619856d 100644
 --- a/crates/meow-listener/src/lib.rs
 +++ b/crates/meow-listener/src/lib.rs
 @@ -7,6 +7,9 @@

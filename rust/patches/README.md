@@ -30,21 +30,17 @@ Keep this ordering when adding or renumbering patches.
 - `0006-proxy-ip-read-only.patch` lets exit-IP probes use the existing group
   selection logic without updating group usage, selection, or health state.
 - `0007-dns-events.patch` observes completed DNS responses, preserves the
-  source of the selected reply and carries flow UIDs into the upstream DNS
-  outbound.
-- `0008-dns-event-delivery.patch` queues event formatting and UID lookups
-  separately from DNS replies. In-flight UID lookups use a bounded wait
-  outside the formatting worker.
-- `0009-dns-event-history.patch` retains the latest 1,000 events in memory
-  during the core session and replays them before live events. It reuses
-  parsed questions for simple address queries and publishes deferred UID
-  results directly to the same history and live feed.
-- `0010-dns-tcp-frame-write.patch` sends the TCP DNS length prefix and
+  selected reply source and carries flow UIDs into the DNS outbound. It
+  reuses parsed address questions and queues formatting and bounded UID
+  lookups separately from replies. Subscribers receive the latest 1,000
+  events from the current session before live events.
+- `0008-dns-tcp-frame-write.patch` sends the TCP DNS length prefix and
   payload together to avoid waiting on a delayed ACK between them.
-- `0011-socks5-udp-association.patch` exposes the native SOCKS5 UDP session
+- `0009-socks5-udp-association.patch` exposes the native SOCKS5 UDP session
   table to authenticated bridge listeners. Both inputs use the same destination
-  keys, routing, packet connections, reply source, and idle eviction. The bridge
-  supplies authenticated flow metadata and encodes the reply in PROXY v2.
+  keys, routing, connection tracking, reply source and idle eviction. The bridge
+  supplies authenticated flow metadata and writes the PROXY v2 reply header
+  directly into the space reserved by the upstream relay.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android

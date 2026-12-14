@@ -128,10 +128,10 @@ isolated validation executes the sibling `libmeow.so`.
   identity files with comments. CLI also reads `CLASH_AGE_SECRET_KEY`.
 - Logs use `{level,message,time}` with millisecond timestamps. Traffic exposes
   sampled bytes/second and cumulative counters. Provider timestamps/DTOs match
-  META; connection queries reuse the core API. `closeAllConnections` and
-  `DELETE /connections` close tracked TCP and flush UDP NAT/listener sessions.
-  UDP remains absent from the connection list. Memory is process
-  RSS bytes, rather than Go's managed-heap metric.
+  META. `GET /connections` lists tracked TCP and UDP flows, and
+  `DELETE /connections/{id}` closes an individual flow. `closeAllConnections`
+  and `DELETE /connections` close all tracked flows and flush UDP NAT and
+  listener sessions, including pending dials. Memory reports process RSS in bytes.
   `clash-for-android.ui-subtitle-pattern` splits provider node titles/subtitles
   case-insensitively, excluding groups, using the existing fancy-regex engine.
   Invalid/unsupported patterns warn and leave names/types unchanged. This does
@@ -229,7 +229,8 @@ port 53 to `{name: dns-out, type: dns}`; TCP and UDP queries use the tunnel's
 live resolver, including Fake-IP and resolver changes after config reload.
 For Android named TPROXY listeners, omitted `firewall` defaults to `false`;
 explicit `true` is rejected because the supervisor owns rules.
-The upstream UDP path excludes destinations whose port equals the listener port.
+The UDP loop guard rejects packets targeting the listener itself. If interface
+enumeration fails, a wildcard listener rejects all same-port destinations.
 
 ## System DNS
 
@@ -271,12 +272,10 @@ with bounded backtracking; it is not the full .NET/regexp2 engine. Invalid API
 patterns return 400. Status ranges accept Mihomo's slash/comma separators and
 `*`; an empty range accepts any status, matching the Go binding.
 
-The `inUse` optimization uses Meow's tracked TCP connections and upstream's
-second-resolution start timestamps. UDP-only activity
-still uses a health probe because Meow exposes no per-flow UDP receive history.
-Switches close affected TCP connections and UDP NAT sessions; a load-balance
-ancestor's UDP sessions are refreshed together because their exact member chains
-are not exposed by Meow.
+The `inUse` optimization checks received bytes on tracked TCP and UDP flows
+using Meow's second-resolution start timestamps. A switch closes flows whose
+recorded proxy chain includes the switched group. Other flows through the
+same load-balancing group stay open.
 
 ## Tests
 

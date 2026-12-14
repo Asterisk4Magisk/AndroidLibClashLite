@@ -332,7 +332,7 @@ impl Checker {
         if selection.set(to).await.is_err() {
             return false;
         }
-        close_connections_through(&self.service.tunnel, name, &route);
+        close_connections_through(&self.service.tunnel, name);
         true
     }
 
@@ -482,49 +482,11 @@ fn is_leaf(proxy: &Arc<dyn Proxy>) -> bool {
         )
 }
 
-fn close_connections_through(tunnel: &Tunnel, group: &str, route: &RouteTable) {
+fn close_connections_through(tunnel: &Tunnel, group: &str) {
+    // Meow tracks the actual dial chain for both TCP and UDP flows.
     for connection in tunnel.statistics().active_connections() {
         if connection.chains.iter().any(|p| p.as_ref() == group) {
             tunnel.statistics().close_connection(connection.id);
-        }
-    }
-    // meow's UDP NAT records the rule's outbound name, not per-flow chains.
-    // Follow selected parents; a load-balance ancestor must refresh all its
-    // sessions because the exact member used by each datagram is not exposed.
-    let uses_group = |name: &str| {
-        if name == group {
-            return true;
-        }
-        let mut pending: Vec<_> = route.proxies.get(name).cloned().into_iter().collect();
-        let mut seen = HashSet::new();
-        while let Some(proxy) = pending.pop() {
-            if proxy.name() == group {
-                return true;
-            }
-            if !seen.insert(proxy.name().to_owned()) {
-                continue;
-            }
-            let members = proxy.member_proxies().unwrap_or_default();
-            if let Some(selected) = proxy.current() {
-                pending.extend(members.into_iter().filter(|p| p.name() == selected));
-            } else {
-                pending.extend(members);
-            }
-        }
-        false
-    };
-    let table = &tunnel.inner().nat_table;
-    let sessions: Vec<_> = table
-        .iter()
-        .filter(|s| uses_group(&s.proxy_name))
-        .map(|entry| (*entry.key(), entry.value().clone()))
-        .collect();
-    for (key, session) in sessions {
-        if table
-            .remove_if(&key, |_, active| Arc::ptr_eq(active, &session))
-            .is_some()
-        {
-            let _ = session.conn.close();
         }
     }
 }

@@ -86,7 +86,7 @@ pub fn capabilities() -> String {
         "dnsOutbound":true, "tunDnsTcp":true, "tunDnsUdp":true,
         "ageIdentities":["X25519"], "tunStacks":["lwip"], "selectableCongestionController":false,
         "congestionControllers":[], "congestionControllerStacks":[],
-        "listenerHotReload":false, "connectionTracking":["tcp"], "memoryMetric":"rss",
+        "listenerHotReload":false, "connectionTracking":["tcp","udp"], "memoryMetric":"rss",
         "configDiagnostics":true, "uiSubtitlePattern":true,
         "dnsOptions":{"direct-nameserver":true,"direct-nameserver-follow-policy":true,"respect-rules":false,"prefer-h3":false}
     })

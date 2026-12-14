@@ -137,10 +137,10 @@ index d516f07..7f6d02c 100644
 
 diff --git a/crates/meow-dns/src/events.rs b/crates/meow-dns/src/events.rs
 new file mode 100644
-index 0000000..eaf5760
+index 0000000..addabc8
 --- /dev/null
 +++ b/crates/meow-dns/src/events.rs
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,586 @@
 +//! Structured events for client DNS requests. The controller subscribes to a
 +//! bounded feed so publishing an event never waits for an HTTP reader.
 +use crate::client::DnsClient;
@@ -149,18 +149,20 @@ index 0000000..eaf5760
 +    op::{Message, MessageType, OpCode},
 +    rr::RData,
 +};
++use parking_lot::RwLock;
 +use serde::Serialize;
 +use std::{
 +    cell::RefCell,
++    collections::VecDeque,
 +    fmt::Write as _,
 +    sync::{
-+        atomic::{AtomicUsize, Ordering},
-+        Arc, LazyLock, Mutex,
++        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
++        Arc, Mutex,
 +    },
-+    time::{Instant, SystemTime, UNIX_EPOCH},
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 +};
 +use tokio::{
-+    sync::{broadcast, oneshot},
++    sync::{broadcast, mpsc, oneshot, watch, Semaphore},
 +    time,
 +};
 +
@@ -178,7 +180,7 @@ index 0000000..eaf5760
 +
 +pub(crate) fn set_client(client: &DnsClient) {
 +    if enabled() {
-+        let _ = ORIGIN.try_with(|value| *value.borrow_mut() = client.event_origin());
++        let _ = TRACE.try_with(|value| value.borrow_mut().origin = client.event_origin());
 +    }
 +}
 +
@@ -190,7 +192,7 @@ index 0000000..eaf5760
 +    pub outbound_tag: Option<String>,
 +}
 +
-+#[derive(Clone, Serialize)]
++#[derive(Serialize)]
 +struct Answer {
 +    name: String,
 +    #[serde(rename = "type")]
@@ -198,7 +200,7 @@ index 0000000..eaf5760
 +    data: String,
 +}
 +
-+#[derive(Clone, Serialize)]
++#[derive(Serialize)]
 +#[serde(rename_all = "camelCase")]
 +pub struct Event {
 +    seq: u64,
@@ -221,22 +223,97 @@ index 0000000..eaf5760
 +    outbound_tag: Option<String>,
 +    #[serde(skip_serializing_if = "Option::is_none")]
 +    uid: Option<u32>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    uid_source: Option<&'static str>,
 +}
 +
-+static FEED: LazyLock<Mutex<(u64, broadcast::Sender<Event>)>> =
-+    LazyLock::new(|| Mutex::new((0, broadcast::channel(64).0)));
++const HISTORY_CAPACITY: usize = 1_000;
++const PENDING_CAPACITY: usize = 64;
++
++struct EventFeed {
++    history: VecDeque<Arc<Event>>,
++    live: broadcast::Sender<Arc<Event>>,
++    closed: bool,
++}
++
++impl EventFeed {
++    fn publish(&mut self, mut event: Event) {
++        if self.closed {
++            return;
++        }
++        event.seq = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
++        let event = Arc::new(event);
++        if self.history.len() == HISTORY_CAPACITY {
++            self.history.pop_front();
++        }
++        self.history.push_back(Arc::clone(&event));
++        let _ = self.live.send(event);
++    }
++}
++
++struct Feed {
++    pending: mpsc::Sender<PendingEvent>,
++    events: Arc<Mutex<EventFeed>>,
++}
++
++impl Feed {
++    fn new(attribute_uid: impl Fn() -> bool + Send + 'static) -> Self {
++        let (pending, receiver) = mpsc::channel(PENDING_CAPACITY);
++        let (live, _) = broadcast::channel(HISTORY_CAPACITY + PENDING_CAPACITY);
++        let events = Arc::new(Mutex::new(EventFeed {
++            history: VecDeque::with_capacity(HISTORY_CAPACITY),
++            live,
++            closed: false,
++        }));
++        let output = Arc::clone(&events);
++        let runtime = tokio::runtime::Handle::current();
++        tokio::task::spawn_blocking(move || {
++            format_events(receiver, output, runtime, attribute_uid)
++        });
++        Self { pending, events }
++    }
++}
++
++static FEED: RwLock<Option<Feed>> = RwLock::new(None);
++static ENABLED: AtomicBool = AtomicBool::new(false);
 +static SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
++static SEQUENCE: AtomicU64 = AtomicU64::new(0);
++
++pub fn start_collection(attribute_uid: impl Fn() -> bool + Send + 'static) {
++    let mut feed = FEED.write();
++    feed.get_or_insert_with(|| Feed::new(attribute_uid));
++    ENABLED.store(true, Ordering::Relaxed);
++}
++
++pub fn stop_collection() {
++    let feed = {
++        let mut current = FEED.write();
++        ENABLED.store(false, Ordering::Relaxed);
++        current.take()
++    };
++    if let Some(feed) = feed {
++        feed.events.lock().expect("DNS event history").closed = true;
++    }
++}
 +
 +pub fn enabled() -> bool {
++    ENABLED.load(Ordering::Relaxed)
++}
++
++pub fn has_subscribers() -> bool {
 +    SUBSCRIBERS.load(Ordering::Relaxed) != 0
 +}
 +
 +pub struct Subscription {
-+    receiver: broadcast::Receiver<Event>,
++    history: std::vec::IntoIter<Arc<Event>>,
++    receiver: broadcast::Receiver<Arc<Event>>,
 +}
 +
 +impl Subscription {
-+    pub async fn recv(&mut self) -> Option<Event> {
++    pub async fn recv(&mut self) -> Option<Arc<Event>> {
++        if let Some(event) = self.history.next() {
++            return Some(event);
++        }
 +        loop {
 +            match self.receiver.recv().await {
 +                Ok(event) => return Some(event),
@@ -253,19 +330,37 @@ index 0000000..eaf5760
 +    }
 +}
 +
-+pub fn subscribe() -> Subscription {
-+    let receiver = FEED.lock().expect("DNS event feed").1.subscribe();
++pub fn subscribe() -> Option<Subscription> {
++    // Copy the history under its own lock. The DNS entry point only reads FEED.
++    let feed = Arc::clone(&FEED.read().as_ref()?.events);
++    let events = feed.lock().expect("DNS event history");
++    if events.closed {
++        return None;
++    }
++    let history = events
++        .history
++        .iter()
++        .cloned()
++        .collect::<Vec<_>>()
++        .into_iter();
++    let receiver = events.live.subscribe();
 +    SUBSCRIBERS.fetch_add(1, Ordering::Relaxed);
-+    Subscription { receiver }
++    Some(Subscription { history, receiver })
++}
++
++#[derive(Default)]
++pub(crate) struct Trace {
++    origin: Origin,
++    question: Option<Question>,
 +}
 +
 +tokio::task_local! {
-+    pub(crate) static ORIGIN: RefCell<Origin>;
++    pub(crate) static TRACE: RefCell<Trace>;
 +}
 +
 +pub(crate) fn set_origin(origin: Origin) {
 +    if enabled() {
-+        let _ = ORIGIN.try_with(|value| *value.borrow_mut() = origin);
++        let _ = TRACE.try_with(|value| value.borrow_mut().origin = origin);
 +    }
 +}
 +
@@ -282,44 +377,209 @@ index 0000000..eaf5760
 +        receiver: oneshot::Receiver<Option<u32>>,
 +        deadline: time::Instant,
 +    },
++    Connection(watch::Receiver<Option<Option<u32>>>),
++}
++
++enum Question {
++    Parsed { name: String, qtype: u16 },
++    Wire(Vec<u8>),
++}
++
++// Reuse the DNS server's parsed name for simple, complete address questions.
++// The wire fallback preserves validation and escaping for other packets.
++pub(crate) fn set_question(data: &[u8], question_len: usize, domain: &str, qtype: u16) {
++    let _ = TRACE.try_with(|value| {
++        if !matches!(qtype, 1 | 28)
++            || !(5..=259).contains(&question_len)
++            || data.len() != 12 + question_len
++            || data[6..12] != [0; 6]
++        {
++            return;
++        }
++        let mut labels = &data[12..data.len() - 4];
++        while let Some((&length, rest)) = labels.split_first() {
++            if length == 0 {
++                break;
++            }
++            let (label, remaining) = rest.split_at(usize::from(length));
++            if !label
++                .iter()
++                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
++            {
++                return;
++            }
++            labels = remaining;
++        }
++        let mut name = String::with_capacity(domain.len() + 1);
++        name.push_str(domain);
++        name.push('.');
++        value.borrow_mut().question = Some(Question::Parsed { name, qtype });
++    });
++}
++
++struct PendingEvent {
++    completed: SystemTime,
++    delay: u64,
++    question: Question,
++    response: Option<Vec<u8>>,
++    origin: Origin,
++    uid: QueryUid,
++    timed_out: bool,
++}
++
++pub(crate) struct Observation {
++    pending: mpsc::WeakSender<PendingEvent>,
++    start: Instant,
++}
++
++pub(crate) fn begin() -> Option<Observation> {
++    if !enabled() {
++        return None;
++    }
++    let feed = FEED.try_read()?;
++    Some(Observation {
++        pending: feed.as_ref()?.pending.downgrade(),
++        start: Instant::now(),
++    })
 +}
 +
 +pub(crate) fn finish(
-+    start: Instant,
++    observation: Observation,
 +    query: &[u8],
 +    response: Option<&[u8]>,
 +    uid: QueryUid,
 +    timed_out: bool,
 +) {
-+    if !enabled() {
-+        return;
-+    }
-+    let completed = SystemTime::now();
-+    let delay = start.elapsed().as_millis() as u64;
-+    let Ok(query) = Message::from_vec(query) else {
++    // A query can finish after the core stops. Its original sender expires
++    // with that session, and copying runs outside the feed lock.
++    let Some(pending) = observation.pending.upgrade() else {
 +        return;
 +    };
-+    if query.metadata.message_type != MessageType::Query || query.metadata.op_code != OpCode::Query
-+    {
-+        return;
-+    }
-+    let Some(question) = query.queries.first() else {
++    let Ok(slot) = pending.try_reserve() else {
 +        return;
 +    };
-+    let response = response.and_then(|bytes| Message::from_vec(bytes).ok());
-+    let origin = ORIGIN.with(|origin| origin.take());
-+    let mut event = Event {
++    let trace = TRACE.with(|trace| trace.take());
++    slot.send(PendingEvent {
++        completed: SystemTime::now(),
++        delay: observation.start.elapsed().as_millis() as u64,
++        question: trace
++            .question
++            .unwrap_or_else(|| Question::Wire(query.to_vec())),
++        response: response.map(<[u8]>::to_vec),
++        origin: trace.origin,
++        uid,
++        timed_out,
++    });
++}
++
++const DEFERRED_UID_LIMIT: usize = 16;
++const UID_WAIT: Duration = Duration::from_millis(25);
++
++fn format_events(
++    mut pending: mpsc::Receiver<PendingEvent>,
++    output: Arc<Mutex<EventFeed>>,
++    runtime: tokio::runtime::Handle,
++    attribute_uid: impl Fn() -> bool + Send + 'static,
++) {
++    let slots = Arc::new(Semaphore::new(DEFERRED_UID_LIMIT));
++    while let Some(mut event) = pending.blocking_recv() {
++        if !attribute_uid() {
++            event.uid = QueryUid::Known(None);
++        } else if let Some(uid) = ready_uid(&mut event.uid) {
++            event.uid = QueryUid::Known(uid);
++        } else if has_subscribers() && !matches!(event.uid, QueryUid::Known(_)) {
++            if let Ok(permit) = slots.clone().try_acquire_owned() {
++                let uid = std::mem::replace(&mut event.uid, QueryUid::Known(None));
++                let Some(mut event) = format_event(event) else {
++                    continue;
++                };
++                let output = Arc::downgrade(&output);
++                runtime.spawn(async move {
++                    let _permit = permit;
++                    event.uid = wait_for_uid(uid).await;
++                    event.uid_source = event.uid.map(|_| "socket");
++                    if let Some(output) = output.upgrade() {
++                        output.lock().expect("DNS event history").publish(event);
++                    }
++                });
++                continue;
++            }
++        }
++        if let Some(event) = format_event(event) {
++            output.lock().expect("DNS event history").publish(event);
++        }
++    }
++}
++
++// The outer option says whether the owner query has completed, even if it found no UID.
++fn ready_uid(uid: &mut QueryUid) -> Option<Option<u32>> {
++    match uid {
++        QueryUid::Pending { receiver, .. } => match receiver.try_recv() {
++            Ok(uid) => Some(uid),
++            Err(oneshot::error::TryRecvError::Closed) => Some(None),
++            Err(oneshot::error::TryRecvError::Empty) => None,
++        },
++        QueryUid::Connection(receiver) => *receiver.borrow(),
++        _ => None,
++    }
++}
++
++async fn wait_for_uid(uid: QueryUid) -> Option<u32> {
++    match uid {
++        QueryUid::Pending { receiver, deadline } => {
++            let deadline = deadline.min(time::Instant::now() + UID_WAIT);
++            time::timeout_at(deadline, receiver)
++                .await
++                .ok()
++                .and_then(Result::ok)
++                .flatten()
++        }
++        QueryUid::Connection(mut receiver) => {
++            time::timeout(UID_WAIT, receiver.wait_for(Option::is_some))
++                .await
++                .ok()
++                .and_then(Result::ok)
++                .and_then(|uid| (*uid).flatten())
++        }
++        _ => None,
++    }
++}
++
++fn format_event(event: PendingEvent) -> Option<Event> {
++    let (qname, qtype) = match event.question {
++        Question::Parsed { name, qtype } => (name, qtype),
++        Question::Wire(bytes) => {
++            let query = Message::from_vec(&bytes).ok()?;
++            if query.metadata.message_type != MessageType::Query
++                || query.metadata.op_code != OpCode::Query
++            {
++                return None;
++            }
++            let question = query.queries.first()?;
++            (question.name.to_ascii(), u16::from(question.query_type))
++        }
++    };
++    let response = event
++        .response
++        .as_deref()
++        .and_then(|bytes| Message::from_vec(bytes).ok());
++    let uid = match event.uid {
++        QueryUid::Known(uid) => uid,
++        QueryUid::Pending { .. } | QueryUid::Connection(_) => None,
++    };
++    Some(Event {
 +        seq: 0,
-+        time: completed
++        time: event
++            .completed
 +            .duration_since(UNIX_EPOCH)
 +            .unwrap_or_default()
 +            .as_millis() as u64,
-+        delay,
-+        qname: question.name.to_ascii(),
-+        qtype: u16::from(question.query_type),
++        delay: event.delay,
++        qname,
++        qtype,
 +        status: if response.is_some() {
 +            "answered"
-+        } else if timed_out {
++        } else if event.timed_out {
 +            "timeout"
 +        } else {
 +            "failed"
@@ -328,53 +588,29 @@ index 0000000..eaf5760
 +            .as_ref()
 +            .map(|msg| u16::from(msg.metadata.response_code)),
 +        answers: response.map(|msg| {
++            let mut remaining = 8 * 1024_usize;
 +            msg.answers
 +                .iter()
-+                .map(|rr| Answer {
-+                    name: rr.name.to_ascii(),
-+                    record_type: u16::from(rr.record_type()),
-+                    data: record_data(&rr.data),
++                .take(64)
++                .map_while(|rr| {
++                    let name = rr.name.to_ascii();
++                    let data = record_data(&rr.data);
++                    remaining = remaining.checked_sub(name.len() + data.len())?;
++                    Some(Answer {
++                        name,
++                        record_type: u16::from(rr.record_type()),
++                        data,
++                    })
 +                })
 +                .collect()
 +        }),
-+        answer_source: origin.source,
-+        upstream: origin.upstream.as_deref().and_then(upstream_address),
-+        route: origin.route,
-+        outbound_tag: origin.outbound_tag,
-+        uid: None,
-+    };
-+    match uid {
-+        QueryUid::Known(uid) => event.uid = uid,
-+        QueryUid::Pending {
-+            mut receiver,
-+            deadline,
-+        } => match receiver.try_recv() {
-+            Ok(uid) => event.uid = uid,
-+            Err(oneshot::error::TryRecvError::Empty) => {
-+                tokio::spawn(async move {
-+                    event.uid = time::timeout_at(deadline, receiver)
-+                        .await
-+                        .ok()
-+                        .and_then(Result::ok)
-+                        .flatten();
-+                    publish(event);
-+                });
-+                return;
-+            }
-+            Err(oneshot::error::TryRecvError::Closed) => {}
-+        },
-+    }
-+    publish(event);
-+}
-+
-+fn publish(mut event: Event) {
-+    if !enabled() {
-+        return;
-+    }
-+    let mut feed = FEED.lock().expect("DNS event feed");
-+    feed.0 += 1;
-+    event.seq = feed.0;
-+    let _ = feed.1.send(event);
++        answer_source: event.origin.source,
++        upstream: event.origin.upstream.as_deref().and_then(upstream_address),
++        route: event.origin.route,
++        outbound_tag: event.origin.outbound_tag,
++        uid,
++        uid_source: uid.map(|_| "socket"),
++    })
 +}
 +
 +fn record_data(data: &RData) -> String {
@@ -504,10 +740,10 @@ index 7943c85..7b35b7e 100644
  pub mod host_resolver_hook;
  pub mod resolver;
 diff --git a/crates/meow-dns/src/resolver.rs b/crates/meow-dns/src/resolver.rs
-index 5cded04..8712619 100644
+index f13b692..4883aaa 100644
 --- a/crates/meow-dns/src/resolver.rs
 +++ b/crates/meow-dns/src/resolver.rs
-@@ -819,7 +819,7 @@ async fn query_pool_set(
+@@ -822,7 +822,7 @@ async fn query_pool_set(
                  started.elapsed().as_millis()
              );
              // A positive answer always wins, regardless of grace state.
@@ -516,7 +752,7 @@ index 5cded04..8712619 100644
          }
          conn_note!(
              Dns,
-@@ -836,7 +836,7 @@ async fn query_pool_set(
+@@ -839,7 +839,7 @@ async fn query_pool_set(
              // failure used to leave the timer unset, and a later
              // definitive negative could then never enter this branch —
              // the tier would wait out every upstream's full timeout).
@@ -525,7 +761,7 @@ index 5cded04..8712619 100644
              negative_deadline = Some(tokio::time::Instant::now() + NEGATIVE_GRACE_PERIOD);
          } else if definitive
              && !negative
-@@ -846,7 +846,7 @@ async fn query_pool_set(
+@@ -849,7 +849,7 @@ async fn query_pool_set(
              // A definitive negative strictly improves on a partial failure
              // kept as the last-resort answer. First-wins still applies
              // between two answers of equal quality.
@@ -534,7 +770,7 @@ index 5cded04..8712619 100644
          }
      }
      (negative, upstream_err)
-@@ -1008,12 +1008,24 @@ async fn query_pool_generic(
+@@ -1011,12 +1011,24 @@ async fn query_pool_generic(
      name: &Name,
      record_type: RecordType,
  ) -> Option<Message> {
@@ -563,7 +799,7 @@ index 5cded04..8712619 100644
              tokio::pin!(f1);
              tokio::pin!(f2);
              tokio::select! {
-@@ -1030,13 +1042,16 @@ async fn query_pool_generic(
+@@ -1033,13 +1045,16 @@ async fn query_pool_generic(
          _ => {
              let futs: Vec<_> = clients
                  .iter()
@@ -585,7 +821,7 @@ index 5cded04..8712619 100644
  }
 
  impl Resolver {
-@@ -2082,6 +2097,7 @@ impl Resolver {
+@@ -2085,6 +2100,7 @@ impl Resolver {
          if self.mode == DnsMode::FakeIp {
              if let Some(pool) = &self.fakeip_v4 {
                  if !self.skipper_bypasses(host) {
@@ -593,7 +829,7 @@ index 5cded04..8712619 100644
                      return LocalLookup::Decided(AddressLookupResult::Answer(
                          pool.lookup(host),
                          self.fakeip_ttl,
-@@ -2090,6 +2106,7 @@ impl Resolver {
+@@ -2093,6 +2109,7 @@ impl Resolver {
              }
          }
          if let Some(hit) = self.fresh_family_hit(host, QueryFamilies::IPV4) {
@@ -601,7 +837,7 @@ index 5cded04..8712619 100644
              return LocalLookup::Decided(hit);
          }
          LocalLookup::Upstream(host)
-@@ -2169,6 +2186,7 @@ impl Resolver {
+@@ -2172,6 +2189,7 @@ impl Resolver {
          if self.mode == DnsMode::FakeIp {
              if let Some(pool) = &self.fakeip_v6 {
                  if !self.skipper_bypasses(host) {
@@ -609,7 +845,7 @@ index 5cded04..8712619 100644
                      return LocalLookup::Decided(AddressLookupResult::Answer(
                          pool.lookup(host),
                          self.fakeip_ttl,
-@@ -2176,10 +2194,12 @@ impl Resolver {
+@@ -2179,10 +2197,12 @@ impl Resolver {
                  }
              } else if self.fakeip_v4.is_some() && !self.skipper_bypasses(host) {
                  // v4-only fake-ip config: suppress AAAA so clients fall back.
@@ -622,7 +858,7 @@ index 5cded04..8712619 100644
              return LocalLookup::Decided(hit);
          }
          LocalLookup::Upstream(host)
-@@ -2214,6 +2234,9 @@ impl Resolver {
+@@ -2217,6 +2237,9 @@ impl Resolver {
          } else {
              &cached.v6
          };
@@ -632,7 +868,7 @@ index 5cded04..8712619 100644
          match hit {
              FamilyCacheHit::Answer(ips, ttl) => Some(AddressLookupResult::Answer(ips[0], *ttl)),
              FamilyCacheHit::NoData => Some(AddressLookupResult::NoData),
-@@ -2270,6 +2293,9 @@ impl Resolver {
+@@ -2273,6 +2296,9 @@ impl Resolver {
                  return AddressLookupResult::Failed;
              }
          };
@@ -643,19 +879,26 @@ index 5cded04..8712619 100644
              &set.v4
          } else {
 diff --git a/crates/meow-dns/src/server.rs b/crates/meow-dns/src/server.rs
-index 68fb166..af59d9f 100644
+index bbcce11..0871212 100644
 --- a/crates/meow-dns/src/server.rs
 +++ b/crates/meow-dns/src/server.rs
-@@ -238,7 +238,7 @@ impl DnsServer {
+@@ -265,7 +265,14 @@ impl DnsServer {
          resolver: &Resolver,
          charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
      ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
 -        Self::handle_query_inner(data, resolver, charge).await
-+        Self::observe_query(data, resolver, crate::events::QueryUid::Known(None), None, charge).await
++        Self::observe_query(
++            data,
++            resolver,
++            crate::events::QueryUid::Known(None),
++            None,
++            charge,
++        )
++        .await
      }
 
      /// [`Self::handle_query_charged`] plus UDP payload fitting. Kept
-@@ -250,10 +250,69 @@ impl DnsServer {
+@@ -277,10 +284,55 @@ impl DnsServer {
          resolver: &Resolver,
          charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
      ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
@@ -664,21 +907,6 @@ index 68fb166..af59d9f 100644
          Ok(fit_udp_response_wire(data, response))
      }
 
-+    pub async fn handle_query_with_timeout(
-+        data: &[u8],
-+        resolver: &Resolver,
-+        uid: Option<u32>,
-+        timeout: std::time::Duration,
-+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-+        Self::handle_query_with_deadline(
-+            data,
-+            resolver,
-+            crate::events::QueryUid::Known(uid),
-+            tokio::time::Instant::now() + timeout,
-+        )
-+        .await
-+    }
-+
 +    pub async fn handle_query_with_deadline(
 +        data: &[u8],
 +        resolver: &Resolver,
@@ -702,22 +930,23 @@ index 68fb166..af59d9f 100644
 +                None => query.await,
 +            }
 +        };
-+        if !crate::events::enabled() {
++        let Some(observation) = crate::events::begin() else {
 +            return handle().await;
-+        }
++        };
 +        let uid = match uid {
-+            crate::events::QueryUid::Known(None) => crate::events::QueryUid::Known(crate::events::outbound_uid()),
++            crate::events::QueryUid::Known(None) => {
++                crate::events::QueryUid::Known(crate::events::outbound_uid())
++            }
 +            uid => uid,
 +        };
-+        let start = std::time::Instant::now();
-+        crate::events::ORIGIN
++        crate::events::TRACE
 +            .scope(Default::default(), async {
 +                let result = handle().await;
 +                let timed_out = result
 +                    .as_ref()
 +                    .err()
 +                    .is_some_and(|err| err.is::<tokio::time::error::Elapsed>());
-+                crate::events::finish(start, data, result.as_deref().ok(), uid, timed_out);
++                crate::events::finish(observation, data, result.as_deref().ok(), uid, timed_out);
 +                result
 +            })
 +            .await
@@ -726,7 +955,15 @@ index 68fb166..af59d9f 100644
      async fn handle_query_inner(
          data: &[u8],
          resolver: &Resolver,
-@@ -368,6 +427,7 @@ impl DnsServer {
+@@ -330,6 +382,7 @@ impl DnsServer {
+             );
+             e
+         })?;
++        crate::events::set_question(data, question_len, &domain, qtype);
+         debug!(
+             "DNS query: id={id:#06x} flags={flags:#06x} arcount={arcount} domain={domain} qtype={qtype}"
+         );
+@@ -395,6 +448,7 @@ impl DnsServer {
          // rather than NXDOMAIN — clients may retry on NXDOMAIN but not on an
          // empty-answer NOERROR response.
          if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
@@ -734,7 +971,7 @@ index 68fb166..af59d9f 100644
              // When IPv6 is disabled, an AAAA query for a hosts entry that
              // *does* have a v6 address still returns that address — the
              // hosts file is an explicit user override that takes priority
-@@ -413,6 +473,7 @@ impl DnsServer {
+@@ -440,6 +494,7 @@ impl DnsServer {
          // filtered anyway. This comes *after* the hosts check so a hosts
          // override for the disabled family is still honored.
          if qtype == 28 && !resolver.ipv6_enabled() {
@@ -742,21 +979,20 @@ index 68fb166..af59d9f 100644
              return Ok(Self::build_noerror_empty(id, data, flags, question_len));
          }
 
-@@ -486,6 +547,26 @@ impl DnsServer {
+@@ -513,6 +568,25 @@ impl DnsServer {
      /// `pub` for the TUN dns-hijack path (`meow-listener`), which answers
      /// locally-decidable queries inline instead of spending a task spawn.
      pub fn try_answer_local(data: &[u8], resolver: &Resolver) -> LocalAnswer {
-+        if !crate::events::enabled() {
++        let Some(observation) = crate::events::begin() else {
 +            return Self::try_answer_local_inner(data, resolver);
-+        }
-+        let start = std::time::Instant::now();
-+        crate::events::ORIGIN.sync_scope(Default::default(), || {
++        };
++        crate::events::TRACE.sync_scope(Default::default(), || {
 +            let outcome = Self::try_answer_local_inner(data, resolver);
 +            if let LocalAnswer::Answer(response) = &outcome {
 +                crate::events::finish(
-+                    start,
++                    observation,
 +                    data,
-+                    Some(response),
++                    Some(&response.response),
 +                    crate::events::QueryUid::Known(crate::events::outbound_uid()),
 +                    false,
 +                );
@@ -769,7 +1005,7 @@ index 68fb166..af59d9f 100644
          if data.len() < 12 {
              return LocalAnswer::Drop; // handle_query errs — silently dropped
          }
-@@ -600,6 +681,7 @@ impl DnsServer {
+@@ -627,6 +701,7 @@ impl DnsServer {
                  } else {
                      all_ips.iter().find(|ip| ip.is_ipv6()).copied()
                  };
@@ -777,7 +1013,7 @@ index 68fb166..af59d9f 100644
                  LocalAnswer::Answer(match ip {
                      // The hook's `(domain, addr, ttl)` is captured for the
                      // caller to run off the loop — the response bytes are
-@@ -629,6 +711,7 @@ impl DnsServer {
+@@ -656,6 +731,7 @@ impl DnsServer {
                      )),
                  })
              } else if qtype == 28 && !resolver.ipv6_enabled() {
@@ -785,11 +1021,48 @@ index 68fb166..af59d9f 100644
                  LocalAnswer::Answer(LocalResponse::plain(Self::build_noerror_empty(
                      id,
                      data,
+@@ -716,6 +792,7 @@ impl DnsServer {
+         // Observability parity with handle_query's per-query debug log —
+         // the inline path would otherwise drop the most common query class.
+         if let LocalAnswer::Answer(_) = &outcome {
++            crate::events::set_question(data, question_len, &domain, qtype);
+             debug!("DNS query: id={id:#06x} domain={domain} qtype={qtype} answered locally");
+         }
+         outcome
+@@ -1728,6 +1805,28 @@ pub async fn serve_dns_outbound_stream<S: AsyncRead + AsyncWrite + Unpin>(
+     }
+ }
+
++/// Serve an intercepted TCP DNS flow against its live resolver slot.
++pub async fn serve_tcp_with_uid_lookup<S: AsyncRead + AsyncWrite + Unpin>(
++    mut stream: S,
++    slot: ResolverSlot,
++    mut owner: impl FnMut() -> crate::events::QueryUid,
++) -> std::io::Result<()> {
++    loop {
++        let deadline = tokio::time::Instant::now() + TCP_EXCHANGE_TIMEOUT;
++        let Some(query) =
++            tokio::time::timeout_at(deadline, read_dns_frame(&mut stream, u16::MAX.into()))
++                .await??
++        else {
++            return stream.shutdown().await;
++        };
++        let resolver = Arc::clone(&slot.read().resolver);
++        let response = DnsServer::handle_query_with_deadline(&query, &resolver, owner(), deadline)
++            .await
++            .map_err(std::io::Error::other)?;
++        tokio::time::timeout_at(deadline, write_dns_frame(&mut stream, &response)).await??;
++    }
++}
++
+ /// Read one length-prefixed DNS frame from `stream`. `Ok(None)` is an
+ /// orderly EOF before the first prefix byte — the caller closes cleanly;
+ /// anything shorter than a header or longer than `max_len` is a protocol
 diff --git a/crates/meow-proxy/src/dns_adapter.rs b/crates/meow-proxy/src/dns_adapter.rs
-index 1de9e84..5d71b92 100644
+index 1de9e84..7213f53 100644
 --- a/crates/meow-proxy/src/dns_adapter.rs
 +++ b/crates/meow-proxy/src/dns_adapter.rs
-@@ -117,12 +117,15 @@ impl ProxyAdapter for DnsAdapter {
+@@ -117,12 +117,18 @@ impl ProxyAdapter for DnsAdapter {
          let cell = Arc::clone(&self.cell);
          let budget = Arc::clone(&self.budget);
          let name = self.name.clone();
@@ -800,24 +1073,32 @@ index 1de9e84..5d71b92 100644
          // upstream query nobody reads (issue #974 review).
          let serve = tokio::spawn(async move {
 -            if let Err(error) = serve_dns_outbound_stream(server, cell, budget).await {
-+            if let Err(error) =
-+                meow_dns::events::with_outbound_uid(uid, serve_dns_outbound_stream(server, cell, budget)).await
++            if let Err(error) = meow_dns::events::with_outbound_uid(
++                uid,
++                serve_dns_outbound_stream(server, cell, budget),
++            )
++            .await
 +            {
                  debug!("dns outbound '{name}' tcp serve ended: {error}");
              }
          });
-@@ -136,12 +139,12 @@ impl ProxyAdapter for DnsAdapter {
+@@ -136,11 +142,14 @@ impl ProxyAdapter for DnsAdapter {
          self.reject_inner(metadata)?;
          let (query_tx, query_rx) = mpsc::channel(UDP_QUEUE);
          let (reply_tx, reply_rx) = mpsc::channel(UDP_QUEUE);
 -        let driver = tokio::spawn(run_outbound_datagrams(
-+        let driver = tokio::spawn(meow_dns::events::with_outbound_uid(metadata.uid, run_outbound_datagrams(
-             query_rx,
-             reply_tx,
-             Arc::clone(&self.cell),
-             Arc::clone(&self.budget),
--        ));
-+        )));
+-            query_rx,
+-            reply_tx,
+-            Arc::clone(&self.cell),
+-            Arc::clone(&self.budget),
++        let driver = tokio::spawn(meow_dns::events::with_outbound_uid(
++            metadata.uid,
++            run_outbound_datagrams(
++                query_rx,
++                reply_tx,
++                Arc::clone(&self.cell),
++                Arc::clone(&self.budget),
++            ),
+         ));
          Ok(Box::new(DnsPacketConn {
              queries: query_tx,
-             replies: Mutex::new(reply_rx),

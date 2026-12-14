@@ -112,16 +112,13 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
                             metadata
                         }, || {
                             let token = Arc::clone(&token);
-                            move |out, from, _domain, payload_len| {
+                            move |headroom, from, _domain, payload_len| {
                                 let source = meow_common::canonical_socket_addr(*from);
                                 let reply = Header { source, destination: header.source, ..header };
-                                let mut prefix = [0; MAX_HEADER];
-                                if source.port() == 0 { return false; }
-                                let Ok(n) = encode_into(reply, &token, &mut prefix) else { return false };
+                                if source.port() == 0 { return None; }
+                                let n = encode_into(reply, &token, headroom).ok()?;
                                 let max_wire = if peer.ip().to_canonical().is_ipv4() { 65507 } else { 65527 };
-                                if n + payload_len > max_wire { return false; }
-                                out.extend_from_slice(&prefix[MAX_HEADER - n..]);
-                                true
+                                (n + payload_len <= max_wire).then_some(n)
                             }
                         });
                 }
