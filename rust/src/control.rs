@@ -15,11 +15,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use meow_api::routes::AppState;
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
@@ -124,10 +120,9 @@ async fn extend(State(extension): State<Extension>, mut request: Request, next: 
     let probe = path == "/asterisk/proxy-ip-probe";
     let dns_events = path == crate::dns_events::PATH;
     let reload = path == "/configs" && method == Method::PUT;
-    let save = path == "/api/config/save" && method == Method::POST;
     let memory =
         path == "/memory" && method == Method::GET && !request.headers().contains_key("upgrade");
-    if (custom || capabilities || probe || dns_events || reload || save || memory)
+    if (custom || capabilities || probe || dns_events || reload || memory)
         && !authorized(&request, &extension.app)
     {
         return error(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -212,26 +207,15 @@ async fn extend(State(extension): State<Extension>, mut request: Request, next: 
             _ => error(StatusCode::METHOD_NOT_ALLOWED, "Use GET or PATCH"),
         };
     }
-    if save {
-        return match save_config(&extension).await {
-            Ok(()) => Json(serde_json::json!({"message":"config saved"})).into_response(),
-            Err(e) => error(
-                if extension.app.config_path.is_none() {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                },
-                e,
-            ),
-        };
-    }
     let mut configured = None;
+    let mut disk_reload = None;
     if reload {
         let (parts, body) = request.into_parts();
         let result = async {
             let bytes = to_bytes(body, 32 * 1024 * 1024).await?;
             let body: serde_json::Value = serde_json::from_slice(&bytes)?;
-            let bytes = if let Some(path) = body.get("path").and_then(|p| p.as_str()) {
+            let source = body.get("path").and_then(|p| p.as_str());
+            let bytes = if let Some(path) = source {
                 tokio::fs::read(path).await?
             } else {
                 STANDARD.decode(
@@ -255,6 +239,19 @@ async fn extend(State(extension): State<Extension>, mut request: Request, next: 
             let mut restart = restart_fields(&extension.startup, &raw)?;
             if extension.controller_unix != controller_unix {
                 restart.push("external-controller-unix");
+            }
+            // Forwarding a normalized payload hides a same-file reload from Meow.
+            // Track the original bytes only if this reload commits successfully.
+            if let (Some(path), Some(backing)) = (source, extension.app.config_path.as_deref()) {
+                let same_file = path == backing
+                    || tokio::try_join!(
+                        tokio::fs::canonicalize(path),
+                        tokio::fs::canonicalize(backing)
+                    )
+                    .is_ok_and(|(source, current)| source == current);
+                if same_file {
+                    disk_reload = Some((Box::new(raw), meow_config::sha256_bytes(&bytes)));
+                }
             }
             // Pass the exact bytes checked here; a file can change during reload.
             let payload = serde_json::json!({"payload": STANDARD.encode(normalized)}).to_string();
@@ -285,39 +282,11 @@ async fn extend(State(extension): State<Extension>, mut request: Request, next: 
             extension.app.tunnel.close_all_udp_sessions();
         }
         if let Some(settings) = configured {
+            if let Some((raw, hash)) = disk_reload {
+                extension.app.disk_baseline.reset_from_disk(*raw, hash);
+            }
             extension.autoswitch.apply(settings).await;
         }
     }
     response
-}
-
-async fn save_config(extension: &Extension) -> Result<()> {
-    let path = extension
-        .app
-        .config_path
-        .clone()
-        .context("no backing config file")?;
-    let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
-    let configured = extension.autoswitch.configured().await;
-    let mut value = serde_yaml::to_value(&*extension.app.raw_config.read())?;
-    if let Some(path) = &extension.controller_unix {
-        value["external-controller-unix"] = path.clone().into();
-    }
-    value.as_mapping_mut().context("config mapping")?.insert(
-        "asterisk-auto-switch".into(),
-        serde_yaml::to_value(configured)?,
-    );
-    let yaml = serde_yaml::to_string(&value)?;
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let path = Path::new(&path);
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(path.parent().context("config directory")?)?;
-        temporary.write_all(yaml.as_bytes())?;
-        if path.exists() {
-            std::fs::copy(path, format!("{}.bak", path.display()))?;
-        }
-        temporary.persist(path)?;
-        Ok(())
-    })
-    .await?
 }

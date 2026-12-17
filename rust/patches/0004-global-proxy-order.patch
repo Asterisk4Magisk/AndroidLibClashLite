@@ -1,8 +1,8 @@
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index 638ff1f..7a14d89 100644
+index a08b7b2..db2b723 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -4548,72 +4548,48 @@ fn build_proxy_layer(
+@@ -4617,72 +4617,48 @@ fn build_proxy_layer(
          ));
      }
 
@@ -107,7 +107,7 @@ index 638ff1f..7a14d89 100644
      // Whether `GLOBAL` is the auto-created all-registry selector or a declared
      // group changes what a `dialer-proxy: GLOBAL` edge can reach.
 diff --git a/crates/meow-config/tests/config_persistence_test.rs b/crates/meow-config/tests/config_persistence_test.rs
-index 19ea40a..a3a92c9 100644
+index 9dc475f..7c790e8 100644
 --- a/crates/meow-config/tests/config_persistence_test.rs
 +++ b/crates/meow-config/tests/config_persistence_test.rs
 @@ -349,12 +349,17 @@ rules:

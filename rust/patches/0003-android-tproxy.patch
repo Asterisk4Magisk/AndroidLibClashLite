@@ -334,10 +334,10 @@ index 1cc6cd8..cea0259 100644
      }
 
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index f87b80e..3b1c8e8 100644
+index 9e6c6c6..a08b7b2 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -1122,7 +1122,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
+@@ -1127,7 +1127,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
  /// `ListenerSpec::TProxy::firewall` serde default: managed firewall rules
  /// stay on when a persisted spec predates the field (issue #563).
  fn default_tproxy_firewall() -> bool {
@@ -346,7 +346,7 @@ index f87b80e..3b1c8e8 100644
  }
 
  /// `ListenerSpec::TProxy::udp_timeout` serde default, in seconds — matches
-@@ -9681,18 +9681,18 @@ fn build_named_listeners(
+@@ -9667,18 +9667,18 @@ fn build_named_listeners(
              "tproxy",
              ListenerSpec::TProxy {
                  sni: global_tproxy_sni,

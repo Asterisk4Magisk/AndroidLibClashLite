@@ -263,9 +263,11 @@ Meow's probes, live provider members, Selector API and selection persistence.
 Use `Libclash.queryAutoSwitch()` / `patchAutoSwitch(settingsJSON)`, or the
 authenticated `GET/PATCH /asterisk/auto-switch` routes. Control overrides survive
 `PUT /configs` reloads and are cleared by `stop` followed by a new session.
-Reloads preserve pending restores and restart failure counting. Explicit
-`POST /api/config/save` preserves the YAML extension and saves the configured
-value, rather than persisting the temporary control override.
+Reloads preserve pending restores and restart failure counting.
+`POST /api/config/save` keeps the configured `asterisk-auto-switch` settings.
+Temporary control overrides stay in memory. After startup or a reload from
+the same file, Meow merges runtime changes with edits made on disk. Reloading
+from a payload or a different file makes the next save a full replacement.
 
 The Rust preferred filter uses `fancy-regex`, including lookahead/lookbehind,
 with bounded backtracking; it is not the full .NET/regexp2 engine. Invalid API

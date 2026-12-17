@@ -153,7 +153,7 @@ fn start_inner(
         let mut session = start_config(
             Path::new(home),
             config,
-            config_path,
+            config_path.map(|path| (path, meow_config::sha256_bytes(bytes))),
             settings,
             reload_state,
             controller_unix,
@@ -174,7 +174,7 @@ fn start_inner(
 async fn start_config(
     home: &Path,
     config: Config,
-    config_path: Option<String>,
+    backing: Option<(String, [u8; 32])>,
     settings: crate::autoswitch::Settings,
     reload_state: Option<crate::autoswitch::ReloadState>,
     controller_unix: Option<String>,
@@ -264,10 +264,18 @@ async fn start_config(
         .await?;
     }
     let address = config.api.external_controller;
+    let (config_path, disk_baseline) = match backing {
+        Some((path, hash)) => (
+            Some(path),
+            meow_config::DiskConfigBaseline::from_loaded(config.raw.clone(), hash),
+        ),
+        None => (None, meow_config::DiskConfigBaseline::new()),
+    };
     let app = Arc::new(AppState {
         tunnel,
         secret: config.api.secret,
         config_path,
+        disk_baseline: Arc::new(disk_baseline),
         raw_config: Arc::new(RwLock::new(config.raw)),
         log_tx: crate::logging::channel(),
         proxy_providers: providers,

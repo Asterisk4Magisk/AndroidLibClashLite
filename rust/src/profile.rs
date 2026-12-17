@@ -44,14 +44,11 @@ pub fn decode(bytes: &[u8]) -> Result<Value> {
 /// Decode the profile for Meow, excluding fields owned by the Android binding.
 pub fn decode_core(bytes: &[u8]) -> Result<(Value, Option<String>)> {
     let mut value = decode(bytes)?;
-    let socket = value
-        .as_mapping_mut()
-        .unwrap()
-        .remove(Value::from("external-controller-unix"));
-    let socket = match socket {
+    // The binding serves the socket, but Meow needs the path in RawConfig for saves.
+    let socket = match value.get("external-controller-unix") {
         None | Some(Value::Null) => None,
         Some(Value::String(path)) if path.is_empty() => None,
-        Some(Value::String(path)) => Some(path),
+        Some(Value::String(path)) => Some(path.clone()),
         _ => anyhow::bail!("external-controller-unix must be a path string"),
     };
     if let Some(listeners) = value.get_mut("listeners").and_then(Value::as_sequence_mut) {
