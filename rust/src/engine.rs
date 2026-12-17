@@ -88,7 +88,7 @@ pub fn capabilities() -> String {
         "congestionControllers":[], "congestionControllerStacks":[],
         "listenerHotReload":false, "connectionTracking":["tcp","udp"], "memoryMetric":"rss",
         "configDiagnostics":true, "uiSubtitlePattern":true,
-        "dnsOptions":{"direct-nameserver":true,"direct-nameserver-follow-policy":true,"respect-rules":false,"prefer-h3":false}
+        "dnsOptions":{"direct-nameserver":true,"direct-nameserver-follow-policy":true,"respect-rules":false,"prefer-h3":true}
     })
     .to_string()
 }

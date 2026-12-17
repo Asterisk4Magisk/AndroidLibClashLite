@@ -150,11 +150,12 @@ ROOT identity lookup, listener rollback and FD ownership; use the separate
 
 ## Capability boundary
 
-The Rust binding provides an embedded VPN FD path (lwIP), mixed/HTTP/
-SOCKS listeners, Clash control and a standalone CLI suitable for external SOCKS
-helpers. It preserves the profile's DNS, Fake-IP and sniffer settings rather
-than copying meow-android's app-specific overrides. It does not install ROOT
-firewall rules or routing.
+The Rust binding provides an embedded VPN FD path (lwIP), mixed/HTTP/SOCKS
+listeners, Clash control and a standalone CLI suitable for external SOCKS
+helpers. It adds Meow's WireGuard and MASQUE outbounds and DNS over QUIC / DoH
+over HTTP/3 on top of the default protocol set. It preserves the profile's
+DNS, Fake-IP and sniffer settings rather than copying meow-android's
+app-specific overrides. It does not install ROOT firewall rules or routing.
 
 Both AARs expose `Libclash.capabilities()` and authenticated
 `GET /asterisk/capabilities` with the same JSON schema (`schemaVersion: 1`).
@@ -172,7 +173,7 @@ configuration option is tolerated. Unknown keys can be ignored by callers.
 (`code`, `field`, `message`), without changing the live configuration. It decrypts
 using the configured AGE identities. This is not full configuration validation;
 the Go implementation returns `[]` for a parseable Go profile. Rust reports and
-ignores known unsupported DNS options (`respect-rules`, `prefer-h3`), geodata selection
+ignores known unsupported DNS options (`respect-rules`), geodata selection
 options, `unified-delay`, `tcp-concurrent` and unsupported TUN tuning fields.
 These options cannot block startup and do not change existing Meow behavior.
 Diagnostics omit option values, subscription URLs and credentials. Startup/load

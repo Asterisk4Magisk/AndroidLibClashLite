@@ -11,11 +11,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 meow-common = { path = ".upstream/meow/crates/meow-common", features = ["logbook"] }
-meow-config = { path = ".upstream/meow/crates/meow-config", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun"] }
-meow-dns = { path = ".upstream/meow/crates/meow-dns", features = ["dns-server", "encrypted"] }
+meow-config = { path = ".upstream/meow/crates/meow-config", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "wireguard", "masque", "dns-quic"] }
+meow-dns = { path = ".upstream/meow/crates/meow-dns", features = ["dns-server", "encrypted", "quic-dns"] }
 meow-api = { path = ".upstream/meow/crates/meow-api" }
 meow-tunnel = { path = ".upstream/meow/crates/meow-tunnel" }
-meow-proxy = { path = ".upstream/meow/crates/meow-proxy" }
+meow-proxy = { path = ".upstream/meow/crates/meow-proxy", features = ["wireguard", "masque"] }
 meow-transport = { path = ".upstream/meow/crates/meow-transport", features = ["tls"] }
 meow-listener = { path = ".upstream/meow/crates/meow-listener", features = ["listener-mixed", "listener-http", "listener-socks5"] }
 lwip = { package = "meow-lwip", path = ".upstream/meow/crates/meow-lwip" }

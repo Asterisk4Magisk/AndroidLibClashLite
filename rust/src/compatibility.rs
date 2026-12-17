@@ -38,7 +38,7 @@ pub fn normalize(value: &mut Value) -> Vec<Diagnostic> {
             "geodata",
             &["geodata-mode", "geodata-loader", "geoip-matcher"][..],
         ),
-        ("dns", &["respect-rules", "prefer-h3"][..]),
+        ("dns", &["respect-rules"][..]),
         (
             "tun",
             &[
