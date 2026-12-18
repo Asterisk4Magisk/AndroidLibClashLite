@@ -147,6 +147,9 @@ def build(args, work):
         entries.extend((f'jni/{abi}/{p.name}', p.read_bytes(), True) for p in binaries)
     entries.extend((f'META-INF/licenses/{p.name}', p.read_bytes(), False)
                    for p in sorted((repo / 'rust/licenses').glob('*.txt')))
+    # Android packages AAR assets into the APK but skips top-level META-INF notices.
+    wireguard_license = repo / 'rust/.upstream/meow/crates/meow-wireguard/LICENSE'
+    entries.append(('assets/libclash/licenses/meow-wireguard.txt', wireguard_license.read_bytes(), False))
     entries.append(('META-INF/licenses/AndroidLibClashLite.txt', (repo / 'LICENSE').read_bytes(), False))
     output = pathlib.Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)

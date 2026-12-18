@@ -172,8 +172,8 @@ configuration option is tolerated. Unknown keys can be ignored by callers.
 (`code`, `field`, `message`), without changing the live configuration. It decrypts
 using the configured AGE identities. This is not full configuration validation;
 the Go implementation returns `[]` for a parseable Go profile. Rust reports and
-ignores known unsupported DNS options (`respect-rules`, `prefer-h3`), geodata selection
-options, `unified-delay`, `tcp-concurrent` and unsupported TUN tuning fields.
+ignores geodata selection options, `unified-delay`, `tcp-concurrent` and
+unsupported TUN tuning fields.
 These options cannot block startup and do not change existing Meow behavior.
 Diagnostics omit option values, subscription URLs and credentials. Startup/load
 also logs these warnings, so existing callers need no diagnostic integration.

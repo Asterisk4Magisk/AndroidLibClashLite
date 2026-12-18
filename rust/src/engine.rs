@@ -88,7 +88,7 @@ pub fn capabilities() -> String {
         "congestionControllers":[], "congestionControllerStacks":[],
         "listenerHotReload":false, "connectionTracking":["tcp","udp"], "memoryMetric":"rss",
         "configDiagnostics":true, "uiSubtitlePattern":true,
-        "dnsOptions":{"direct-nameserver":true,"direct-nameserver-follow-policy":true,"respect-rules":false,"prefer-h3":false}
+        "dnsOptions":{"direct-nameserver":true,"direct-nameserver-follow-policy":true,"respect-rules":true,"prefer-h3":true}
     })
     .to_string()
 }
@@ -207,6 +207,13 @@ async fn start_config(
         config.dialer_registry,
     );
     tunnel.spawn_background_tasks();
+    if let Some(cell) = &config.dns.respect_rules_cell {
+        meow_tunnel::rules_dialer::publish(
+            cell,
+            &tunnel,
+            config.dns.respect_rules_bootstrap.clone(),
+        );
+    }
     tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
     ));

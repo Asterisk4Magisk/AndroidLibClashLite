@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 meow-common = { path = ".upstream/meow/crates/meow-common", features = ["logbook"] }
-meow-config = { path = ".upstream/meow/crates/meow-config", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun"] }
+meow-config = { path = ".upstream/meow/crates/meow-config", features = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun", "dns-quic", "wireguard", "masque", "trusttunnel-h3"] }
 meow-dns = { path = ".upstream/meow/crates/meow-dns", features = ["dns-server", "encrypted"] }
 meow-api = { path = ".upstream/meow/crates/meow-api" }
 meow-tunnel = { path = ".upstream/meow/crates/meow-tunnel" }

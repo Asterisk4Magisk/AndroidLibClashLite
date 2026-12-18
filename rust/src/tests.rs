@@ -380,10 +380,10 @@ fn ignored_core_options_do_not_block_startup() {
     let path = directory();
     let _cleanup = Cleanup(path.clone());
     let home = path.to_str().unwrap();
-    let yaml = b"rules: ['MATCH,DIRECT']\ngeodata-mode: true\ngeodata-loader: memconservative\ngeoip-matcher: succinct\nunified-delay: true\ndns: {enable: true, nameserver: ['system://'], respect-rules: true, prefer-h3: true}\ntun: {enable: false, stack: private-stack}\nclash-for-android: {ui-subtitle-pattern: '('}\n";
+    let yaml = b"rules: ['MATCH,DIRECT']\ngeodata-mode: true\ngeodata-loader: memconservative\ngeoip-matcher: succinct\nunified-delay: true\ndns: {enable: true, nameserver: ['quic://127.0.0.1', 'https://127.0.0.1/dns-query'], proxy-server-nameserver: ['127.0.0.1'], respect-rules: true, prefer-h3: true}\ntun: {enable: false, stack: private-stack}\nclash-for-android: {ui-subtitle-pattern: '('}\n";
     let (_, diagnostics) = crate::profile::decode_with_diagnostics(yaml).unwrap();
     let report = serde_json::to_value(diagnostics).unwrap();
-    assert_eq!(report.as_array().unwrap().len(), 8);
+    assert_eq!(report.as_array().unwrap().len(), 6);
     assert!(!report.to_string().contains("private-stack"));
     engine::validate(home, home, yaml).unwrap();
     engine::start(home, home, yaml, None).unwrap();
