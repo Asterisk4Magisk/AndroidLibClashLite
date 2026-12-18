@@ -187,6 +187,8 @@ async fn start_config(
         ),
     ));
     meow_common::logbook::apply(config.general.logbook);
+    // Set this before group and provider checks start, including on JNI reload.
+    meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
     let _ = meow_api::log_stream::reload_log_level(&config.general.log_level);
     let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
     tunnel.set_selection_backing(Arc::clone(&config.selection));

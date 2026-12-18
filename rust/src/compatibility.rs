@@ -30,7 +30,6 @@ pub fn normalize(value: &mut Value) -> Vec<Diagnostic> {
                 "geodata-mode",
                 "geodata-loader",
                 "geoip-matcher",
-                "unified-delay",
                 "tcp-concurrent",
             ][..],
         ),

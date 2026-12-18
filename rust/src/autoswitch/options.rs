@@ -76,8 +76,7 @@ impl Settings {
     }
 
     /// Translate Mihomo's slash/comma ranges into meow's comma syntax.
-    /// Mihomo's empty / '*' expression accepts any status, unlike meow's
-    /// empty-expression default (2xx), so always pass explicit ranges.
+    /// Empty and '*' both accept any status.
     pub fn status_ranges(&self) -> Result<String> {
         let input = self.expected_status.trim();
         if input.is_empty() || input == "*" {

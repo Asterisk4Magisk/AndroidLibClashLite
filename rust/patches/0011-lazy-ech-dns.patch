@@ -1,0 +1,307 @@
+diff --git a/crates/meow-config/src/ech_dns.rs b/crates/meow-config/src/ech_dns.rs
+--- a/crates/meow-config/src/ech_dns.rs
++++ b/crates/meow-config/src/ech_dns.rs
+@@ -1,28 +1,6 @@
+-//! DNS-sourced ECH config lookup and pre-resolution pass.
+-//!
+-//! Resolves the wire-format `ECHConfigList` from an HTTPS (RR type 65) record
+-//! using the system nameservers (`/etc/resolv.conf` on Unix, a small built-in
+-//! fallback list on Windows).  Queries go through the internal `meow-dns`
+-//! client so socket creation can be intercepted by host integrations
+-//! (e.g. Android `protect()`).
+-//!
+-//! # Why not the in-process resolver?
+-//!
+-//! `meow-dns::Resolver` is built *from* the parsed config, so at parse time
+-//! it does not yet exist. We bootstrap with the system nameservers instead.
+-//!
+-//! # Why a separate pre-resolution pass?
+-//!
+-//! `parse_proxy` is sync and called from many places (including sync API
+-//! reload paths and #[test] unit tests). Pushing async DNS into it would
+-//! force a wide cascade. Instead, callers in async contexts run
+-//! [`preresolve_ech`] over the proxy YAML map *before* parsing — it walks
+-//! every proxy with `ech-opts: { enable: true }` and no inline `config:`,
+-//! does the HTTPS lookup, and writes the result back into the map as
+-//! base64. The downstream sync parser then sees a fully inline config.
+-//!
+-//! upstream: `component/ech/dns.go::QueryECHConfigList`
+-use base64::Engine;
++//! Resolve DNS-sourced ECH on the first TLS dial, using the physical network's
++//! resolvers and the existing protected DNS clients. Configuration loading and
++//! provider updates must not wait for network I/O.
+ use hickory_proto::rr::rdata::svcb::SvcParamValue;
+ use hickory_proto::rr::{RData, RecordType};
+ use meow_dns::DnsClient;
+@@ -43,7 +21,7 @@
+ const DOH_FALLBACK_PATH: &str = "/dns-query";
+ /// Bootstrap A records for `cloudflare-dns.com`. Hard-coded so the DoH client
+ /// has somewhere to send the first packet without bootstrapping its own
+-/// resolver. If both fail, ECH lookup silently falls back to plain TLS.
++/// resolver. A failed lookup aborts the dial before the ClientHello.
+ #[cfg(feature = "dns-encrypted")]
+ const DOH_FALLBACK_IPS: &[IpAddr] = &[
+     IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+@@ -91,9 +69,7 @@
+         .collect();
+
+     // DoH fallback: many recursive resolvers refuse/strip HTTPS RR (type 65),
+-    // so layer a public DoH endpoint after the system-NS attempts. Without
+-    // this, ECH bootstrap silently falls back to plain TLS on restrictive
+-    // networks.
++    // so layer a public DoH endpoint after the system-NS attempts.
+     #[cfg(feature = "dns-encrypted")]
+     for ip in DOH_FALLBACK_IPS {
+         clients.push(Arc::new(
+@@ -159,104 +135,23 @@
+     }
+ }
+
+-/// Walk a slice of proxy YAML maps and pre-resolve any DNS-sourced ECH
+-/// configs in-place. Proxies with `ech-opts: { enable: true }` and no
+-/// inline `config:` get a HTTPS-record lookup (using `query-server-name`
+-/// if present, else `server`); on success, the base64 of the wire-format
+-/// `ECHConfigList` is written into `ech-opts.config`.
+-///
+-/// Failures are logged at warn level and leave the map unchanged. The
+-/// node still loads, but `enable: true` stays required: the dial fails
+-/// until an `ECHConfigList` is available instead of sending the real SNI.
+-///
+-/// `strict` (top-level `strict: true`, issue #533): `enable: true` with no
+-/// `config:`, no `query-server-name:`, and no `server:` to query is a
+-/// config *defect* (ECH can never engage) and returns `Err` — DNS lookup
+-/// failures stay lenient in both modes since they are transient.
+-///
+-/// The defect check alone (no network I/O) is [`check_ech_defects`] —
+-/// runtime mutation paths already holding the config-mutation lane call
+-/// that instead of this function so no DNS lookup serializes other
+-/// commits (issue #533 review).
++#[derive(Debug)]
++pub(crate) struct DnsEch(pub String);
++
++#[async_trait::async_trait]
++impl meow_transport::tls::EchResolver for DnsEch {
++    async fn resolve(&self) -> Result<Vec<u8>, String> {
++        fetch_ech_from_dns(&self.0).await
++    }
++}
++
++/// Preserve strict configuration checks for all load and reload callers.
++/// Keep the original query name in the profile so a reload can retry DNS.
+ pub async fn preresolve_ech(
+     proxies: &mut [HashMap<String, Value>],
+     strict: bool,
+ ) -> Result<(), String> {
+-    check_ech_defects(proxies, strict)?;
+-    if crate::is_offline_validate() {
+-        return Ok(());
+-    }
+-    for proxy in proxies {
+-        // REALITY never uses ECH, so its lookup would be wasted. A
+-        // `type: dns` node owns no transport at all — every option key on
+-        // it is ignored — so an `ech-opts:` there must not cost an HTTPS
+-        // lookup either (issue #974 review).
+-        if proxy.contains_key("reality-opts")
+-            || proxy.get("type").and_then(|v| v.as_str()) == Some("dns")
+-        {
+-            continue;
+-        }
+-        let proxy_name = proxy
+-            .get("name")
+-            .and_then(|v| v.as_str())
+-            .unwrap_or("<unnamed>")
+-            .to_string();
+-        let server = proxy
+-            .get("server")
+-            .and_then(|v| v.as_str())
+-            .map(String::from);
+-
+-        let Some(ech_opts) = proxy.get_mut("ech-opts") else {
+-            continue;
+-        };
+-        let Some(ech_map) = ech_opts.as_object_mut() else {
+-            continue;
+-        };
+-
+-        let enabled = ech_map
+-            .get("enable")
+-            .and_then(serde_json::Value::as_bool)
+-            .unwrap_or(false);
+-        if !enabled {
+-            continue;
+-        }
+-        if ech_map.get("config").and_then(|v| v.as_str()).is_some() {
+-            continue;
+-        }
+-
+-        let query_name = ech_map
+-            .get("query-server-name")
+-            .and_then(|v| v.as_str())
+-            .map(String::from)
+-            .or(server);
+-        // No query source: `check_ech_defects` above already warned
+-        // (lenient) or returned Err (strict), so just skip the lookup.
+-        let Some(query_name) = query_name else {
+-            continue;
+-        };
+-
+-        match fetch_ech_from_dns(&query_name).await {
+-            Ok(bytes) => {
+-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+-                tracing::info!(
+-                    proxy = %proxy_name,
+-                    query = %query_name,
+-                    len = bytes.len(),
+-                    "ech-opts: fetched ECH config from DNS HTTPS record"
+-                );
+-                ech_map.insert("config".to_string(), Value::String(b64));
+-            }
+-            Err(e) => {
+-                tracing::warn!(
+-                    proxy = %proxy_name,
+-                    query = %query_name,
+-                    error = %e,
+-                    "ech-opts: DNS lookup failed; dials fail closed until config is reloaded with an ECHConfigList"
+-                );
+-            }
+-        }
+-    }
+-    Ok(())
++    check_ech_defects(proxies, strict)
+ }
+
+ /// `Some(has_query_source)` when a proxy map declares `ech-opts.enable:
+@@ -292,11 +187,7 @@
+     )
+ }
+
+-/// `true` when any proxy map would make [`preresolve_ech`] issue a DNS
+-/// lookup — `ech-opts.enable: true`, no inline `config:`, and a query
+-/// source to ask. Lets a parse that ran only [`check_ech_defects`] (the
+-/// config-mutation lane's no-network load) tell whether the deferred
+-/// preresolve still has work to do.
++/// Whether the proxy maps contain a DNS-backed ECH source.
+ pub(crate) fn needs_ech_dns(proxies: &[HashMap<String, Value>]) -> bool {
+     proxies.iter().any(|p| ech_dns_status(p) == Some(true))
+ }
+@@ -305,9 +196,6 @@
+ /// `ech-opts.enable: true` without `config:` and without any name to query
+ /// (`query-server-name:` or `server:`) is a config defect that can never
+ /// engage ECH — under `strict` it returns `Err`; leniently it warns.
+-/// Runtime paths holding the config-mutation lane run this instead of the
+-/// full preresolve so no DNS lookup serializes other commits (issue #533
+-/// review); writers are expected to have preresolved before storing.
+ pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Result<(), String> {
+     for proxy in proxies {
+         let Some(has_query_source) = ech_dns_status(proxy) else {
+diff --git a/crates/meow-config/src/proxy_parser.rs b/crates/meow-config/src/proxy_parser.rs
+--- a/crates/meow-config/src/proxy_parser.rs
++++ b/crates/meow-config/src/proxy_parser.rs
+@@ -3171,9 +3171,6 @@
+         tls_cfg.fingerprint = client_fingerprint;
+         tls_cfg.reality = reality;
+
+-        // DNS-sourced ECH is written back into `ech-opts.config` before
+-        // this parser runs. `enable: true` with no usable list stays
+-        // required, so the dial fails closed instead of sending the real SNI.
+         // REALITY uses a public cover SNI, so ECH does not apply (mihomo
+         // takes the REALITY path before checking ECH).
+         if tls_cfg.reality.is_some() {
+@@ -4162,10 +4159,19 @@
+         });
+     }
+     match ech_opts.get("config") {
+-        None | Some(serde_json::Value::Null) => Ok(EchRequest {
+-            required: true,
+-            config: None,
+-        }),
++        None | Some(serde_json::Value::Null) => {
++            let query = ech_opts
++                .get("query-server-name")
++                .and_then(serde_json::Value::as_str)
++                .or_else(|| config.get("server").and_then(serde_json::Value::as_str));
++            Ok(EchRequest {
++                required: true,
++                config: query.map(|name| meow_transport::tls::EchOpts::Dns {
++                    resolver: std::sync::Arc::new(crate::ech_dns::DnsEch(name.to_owned())),
++                    cache: Default::default(),
++                }),
++            })
++        }
+         Some(value) => {
+             let Some(inline) = value.as_str() else {
+                 return Err(format!("{kind}: ech-opts.config must be a base64 string"));
+diff --git a/crates/meow-transport/src/tls.rs b/crates/meow-transport/src/tls.rs
+--- a/crates/meow-transport/src/tls.rs
++++ b/crates/meow-transport/src/tls.rs
+@@ -71,13 +71,14 @@
+
+ // ─── Config structs ───────────────────────────────────────────────────────────
+
++/// The embedding config layer supplies the DNS client without introducing
++/// a transport dependency on the resolver.
++#[async_trait]
++pub trait EchResolver: std::fmt::Debug + Send + Sync {
++    async fn resolve(&self) -> std::result::Result<Vec<u8>, String>;
++}
++
+ /// Source of the ECH config list.
+-///
+-/// DNS-sourced ECH (`ech-opts.enable = true` without `ech-opts.config`) is
+-/// resolved by `meow_config::ech_dns` before this layer is built — a
+-/// successful HTTPS-record answer lands here as `Config` bytes. A failed
+-/// lookup leaves [`TlsConfig::ech_required`] set and this field empty, so
+-/// the dial fails instead of sending a cleartext ClientHello.
+ #[derive(Debug, Clone)]
+ pub enum EchOpts {
+     /// Inline ECH config list bytes, base64-decoded by `meow-config` before
+@@ -85,6 +86,11 @@
+     ///
+     /// YAML key: `ech-opts.config`
+     Config(Vec<u8>),
++    /// Share successful DNS lookups across concurrent dials of this node.
++    Dns {
++        resolver: std::sync::Arc<dyn EchResolver>,
++        cache: std::sync::Arc<tokio::sync::OnceCell<Vec<u8>>>,
++    },
+ }
+
+ /// REALITY client authentication parameters for TLS-based outbound proxies.
+@@ -222,7 +228,7 @@
+     /// ECH config source.
+     ///
+     /// `Some(EchOpts::Config(bytes))` → inline ECH config list.
+-    /// DNS-sourced ECH arrives here already resolved; see [`EchOpts`].
++    /// DNS-sourced ECH resolves on first use. See [`EchOpts`].
+     ///
+     /// Applied per connection by BoringSSL. A server rejection rotates the
+     /// stored config only when the replacement list contains a suite this
+diff --git a/crates/meow-transport/src/tls/boring_backend.rs b/crates/meow-transport/src/tls/boring_backend.rs
+--- a/crates/meow-transport/src/tls/boring_backend.rs
++++ b/crates/meow-transport/src/tls/boring_backend.rs
+@@ -1053,8 +1053,23 @@
+             )));
+         }
+
+-        // ECH inline path — per-connection setup on ConnectConfiguration.
+-        if let Some(EchOpts::Config(ech_bytes)) = &ech_snapshot {
++        // Never send a ClientHello on lookup or validation failure. OnceCell
++        // leaves cancelled and failed lookups retryable on the next dial.
++        let ech_bytes = match &ech_snapshot {
++            Some(EchOpts::Config(bytes)) => Some(bytes),
++            Some(EchOpts::Dns { resolver, cache }) => Some(
++                cache
++                    .get_or_try_init(|| async {
++                        let bytes = resolver.resolve().await.map_err(TransportError::Tls)?;
++                        ensure_ech_config_list_usable(&bytes)?;
++                        Ok(bytes)
++                    })
++                    .await
++                    .map_err(ConnectTypedError::Transport)?,
++            ),
++            None => None,
++        };
++        if let Some(ech_bytes) = ech_bytes {
+             cfg.set_ech_config_list(ech_bytes)
+                 .map_err(|e| TransportError::Config(format!("boring: set_ech_config_list: {e}")))
+                 .map_err(ConnectTypedError::Transport)?;

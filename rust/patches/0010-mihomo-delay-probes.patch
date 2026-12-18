@@ -1,0 +1,133 @@
+diff --git a/crates/meow-proxy/src/health.rs b/crates/meow-proxy/src/health.rs
+--- a/crates/meow-proxy/src/health.rs
++++ b/crates/meow-proxy/src/health.rs
+@@ -56,18 +56,17 @@
+     UNIFIED_DELAY.load(Ordering::Relaxed)
+ }
+
+-/// Probe a proxy by dialing the target, issuing an HTTP/1.1 `GET` (two
++/// Probe a proxy by dialing the target, issuing an HTTP/1.1 `HEAD` (two
+ /// keep-alive `HEAD`s under `unified-delay`, timing the second), and
+ /// reading the status line. Returns the total elapsed milliseconds on
+ /// success (status within `expected`), otherwise a classified error.
+ ///
+ /// `expected` is a comma-separated list of status-code ranges
+-/// (e.g. `"200"`, `"200-299"`, `"200,204-206"`). When `None`, any 2xx
+-/// status counts as success — matching upstream Go mihomo's default in
+-/// `component/proxydialer/http.go::httpHealthCheck`.
++/// (e.g. `"200"`, `"200-299"`, `"200,204-206"`). An omitted or empty
++/// range accepts any HTTP response, matching Mihomo's URLTest.
+ ///
+ /// `https://` targets are tunneled through a client-side TLS handshake
+-/// (`meow_transport::tls::TlsLayer`, BoringSSL by default) before the GET. HTTP targets go over the raw
++/// (`meow_transport::tls::TlsLayer`, BoringSSL by default) before the HEAD. HTTP targets go over the raw
+ /// dialed connection.
+ pub async fn url_test(
+     adapter: &dyn ProxyAdapter,
+@@ -966,7 +965,7 @@
+     }
+ }
+
+-/// One `GET` — or, for `unified-delay`, two keep-alive `HEAD`s as mihomo
++/// One `HEAD` — or, for `unified-delay`, two keep-alive `HEAD`s as mihomo
+ /// sends them, returning when the second started. As in mihomo's
+ /// `URLTest`, the first response gates on transport only and the status
+ /// check applies to the response kept: the second's, or — when the second
+@@ -983,9 +982,8 @@
+     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+ {
+     if !unified {
+-        return send_get_and_check(stream, parsed, ranges)
+-            .await
+-            .map(|()| None);
++        send_request(&mut stream, parsed, "HEAD", "close").await?;
++        return check_status(read_status_line(&mut stream).await?, ranges).map(|()| None);
+     }
+     send_request(&mut stream, parsed, "HEAD", "keep-alive").await?;
+     let first = read_head(&mut stream).await?;
+@@ -1075,18 +1073,6 @@
+     Err("response headers too large".into())
+ }
+
+-async fn send_get_and_check<S>(
+-    mut stream: S,
+-    parsed: &ParsedUrl,
+-    ranges: &[(u16, u16)],
+-) -> Result<(), String>
+-where
+-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+-{
+-    send_request(&mut stream, parsed, "GET", "close").await?;
+-    check_status(read_status_line(&mut stream).await?, ranges)
+-}
+-
+ async fn send_request<S>(
+     stream: &mut S,
+     parsed: &ParsedUrl,
+@@ -1099,7 +1085,7 @@
+     // Host header includes the non-default port so virtual-hosted origins
+     // route correctly; mirrors Go net/http's default behaviour. Built in a
+     // Vec so no fixed cap splits the two request shapes — the unified-delay
+-    // HEAD with `keep-alive` runs 6 bytes longer than the plain GET.
++    // HEAD with `keep-alive` is longer than one with `close`.
+     use std::io::Write as _;
+     let default_port = if parsed.https { 443 } else { 80 };
+     // `global-ua` when set, else clash.meta/<version> — read per request,
+@@ -1244,11 +1230,7 @@
+ /// in `meow-proxy` because the spec it validates is this crate's
+ /// probe-domain syntax.
+ ///
+-/// Note the shared `parse_expected` default under it: an empty spec is
+-/// `[200..=299]` — a deliberate divergence from upstream, where empty
+-/// parses to `nil` ranges matching *any* status. It feeds the
+-/// group/delay probe paths too, so changing it for providers alone
+-/// would flip them all.
++/// Delay, group and provider probes share Mihomo's empty-range default.
+ pub fn validate_expected_status(spec: &str) -> Result<(), String> {
+     parse_expected(Some(spec)).map(drop)
+ }
+@@ -1257,10 +1239,7 @@
+ /// `200/302`), or `*` for any status.
+ fn parse_expected(spec: Option<&str>) -> Result<Vec<(u16, u16)>, String> {
+     let s = spec.unwrap_or("").trim();
+-    if s.is_empty() {
+-        return Ok(vec![(200, 299)]);
+-    }
+-    if s == "*" {
++    if s.is_empty() || s == "*" {
+         return Ok(vec![(0, u16::MAX)]);
+     }
+     let mut out = Vec::new();
+@@ -1547,9 +1526,9 @@
+
+     #[test]
+     fn status_mismatch_reports_received_and_accepted_codes() {
+-        let default = parse_expected(None).unwrap();
++        let success = parse_expected(Some("200-299")).unwrap();
+         assert_eq!(
+-            check_status(302, &default).unwrap_err(),
++            check_status(302, &success).unwrap_err(),
+             "unexpected status 302 (expected HTTP 200-299)"
+         );
+         let custom = parse_expected(Some("204/301-302")).unwrap();
+@@ -1570,7 +1549,7 @@
+             Option<&'static [(u16, u16)]>,
+         );
+         let cases: &[Case] = &[
+-            ("default: None is 2xx", None, Some(&[(200, 299)])),
++            ("default: any status", None, Some(&[(0, u16::MAX)])),
+             (
+                 "mihomo slash list",
+                 Some("200/204"),
+@@ -1578,9 +1557,9 @@
+             ),
+             ("mihomo any", Some("*"), Some(&[(0, u16::MAX)])),
+             (
+-                "default: empty string is 2xx",
++                "default: empty string accepts any status",
+                 Some(""),
+-                Some(&[(200, 299)]),
++                Some(&[(0, u16::MAX)]),
+             ),
+             (
+                 "mixed list of codes and ranges",

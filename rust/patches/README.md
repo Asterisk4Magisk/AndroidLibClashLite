@@ -41,6 +41,11 @@ Keep this ordering when adding or renumbering patches.
   keys, routing, connection tracking, reply source and idle eviction. The bridge
   supplies authenticated flow metadata and writes the PROXY v2 reply header
   directly into the space reserved by the upstream relay.
+- `0010-mihomo-delay-probes.patch` uses HEAD for both delay modes and applies
+  Mihomo's default status policy to group, provider and API probes.
+- `0011-lazy-ech-dns.patch` defers DNS-backed ECH to the first TLS connection
+  and shares a validated result across dials of the same node. Failed lookups
+  remain retryable and never permit a cleartext ClientHello.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android

@@ -178,7 +178,7 @@ configuration option is tolerated. Unknown keys can be ignored by callers.
 (`code`, `field`, `message`), without changing the live configuration. It decrypts
 using the configured AGE identities. This is not full configuration validation;
 the Go implementation returns `[]` for a parseable Go profile. Rust reports and
-ignores geodata selection options, `unified-delay`, `tcp-concurrent` and
+ignores geodata selection options, `tcp-concurrent` and
 unsupported TUN tuning fields.
 These options cannot block startup and do not change existing Meow behavior.
 Diagnostics omit option values, subscription URLs and credentials. Startup/load
@@ -186,6 +186,15 @@ also logs these warnings, so existing callers need no diagnostic integration.
 Unsupported proxy types can still use unavailable placeholders. Malformed YAML,
 failed decryption, unavailable resources and port binding failures remain
 validation errors.
+
+Delay probes send HEAD. With `unified-delay: true`, they time the second
+request on the same connection when available. An empty or omitted
+`expected-status` accepts any HTTP status, including 4xx and 5xx. Set an
+explicit range such as `200-299` to require a successful HTTP response.
+
+Nodes requiring ECH without an inline config query DNS on first use. The
+node shares a validated ECH list across connections. Failed lookups abort
+that dial before the TLS handshake and subsequent dials can retry.
 
 For Rust ROOT `PUT /configs`, changes to named/shorthand listeners, controller,
 secret, external UI, inbound authentication, sniffer or `tcp-keepalive*` settings
