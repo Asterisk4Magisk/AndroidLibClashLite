@@ -728,7 +728,7 @@ index 0000000..addabc8
 +    OUTBOUND_UID.try_with(|uid| *uid).ok()
 +}
 diff --git a/crates/meow-dns/src/lib.rs b/crates/meow-dns/src/lib.rs
-index 7943c85..7b35b7e 100644
+index b1330df..ef463e8 100644
 --- a/crates/meow-dns/src/lib.rs
 +++ b/crates/meow-dns/src/lib.rs
 @@ -6,6 +6,7 @@

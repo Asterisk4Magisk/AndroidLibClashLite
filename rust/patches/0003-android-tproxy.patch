@@ -334,7 +334,7 @@ index 1cc6cd8..cea0259 100644
      }
 
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index 9e6c6c6..a08b7b2 100644
+index 4a8ca10..a9a9890 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
 @@ -1127,7 +1127,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
@@ -346,7 +346,7 @@ index 9e6c6c6..a08b7b2 100644
  }
 
  /// `ListenerSpec::TProxy::udp_timeout` serde default, in seconds — matches
-@@ -9667,18 +9667,18 @@ fn build_named_listeners(
+@@ -9734,18 +9734,18 @@ fn build_named_listeners(
              "tproxy",
              ListenerSpec::TProxy {
                  sni: global_tproxy_sni,

@@ -84,10 +84,10 @@ index 5a912ec..d516f07 100644
          if let Some(proxy) = self.proxy.as_ref() {
              if let Transport::Udp { addr } = &self.transport {
 diff --git a/crates/meow-dns/src/lib.rs b/crates/meow-dns/src/lib.rs
-index a59511f..7943c85 100644
+index 35c5450..b1330df 100644
 --- a/crates/meow-dns/src/lib.rs
 +++ b/crates/meow-dns/src/lib.rs
-@@ -44,6 +44,8 @@ pub use server::{
+@@ -46,6 +46,8 @@ pub use server::{
  pub use system::{
      parse_nameserver_token as parse_system_nameserver_token, resolv_conf_nameservers,
  };
@@ -98,10 +98,10 @@ index a59511f..7943c85 100644
  pub use system_hosts::SystemHosts;
  pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
 diff --git a/crates/meow-dns/src/resolver.rs b/crates/meow-dns/src/resolver.rs
-index 171b435..5cded04 100644
+index faff950..f13b692 100644
 --- a/crates/meow-dns/src/resolver.rs
 +++ b/crates/meow-dns/src/resolver.rs
-@@ -557,6 +557,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
+@@ -560,6 +560,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
  /// fall back to well-known public resolvers so bootstrap still succeeds in an
  /// unconfigured environment. This mirrors mihomo's behaviour.
  async fn system_nameservers() -> Vec<SocketAddr> {
@@ -112,7 +112,7 @@ index 171b435..5cded04 100644
      if out.is_empty() {
          // Fallback: well-known public resolvers.
 diff --git a/crates/meow-dns/src/system.rs b/crates/meow-dns/src/system.rs
-index 8e9626f..0dd4c57 100644
+index 34fcc3b..dab01ef 100644
 --- a/crates/meow-dns/src/system.rs
 +++ b/crates/meow-dns/src/system.rs
 @@ -1,7 +1,10 @@

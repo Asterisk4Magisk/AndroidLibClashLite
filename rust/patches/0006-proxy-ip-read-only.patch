@@ -1,5 +1,5 @@
 diff --git a/crates/meow-proxy/src/group/fallback.rs b/crates/meow-proxy/src/group/fallback.rs
-index 6fc65e1..433ce3a 100644
+index e6718c6..40e5a37 100644
 --- a/crates/meow-proxy/src/group/fallback.rs
 +++ b/crates/meow-proxy/src/group/fallback.rs
 @@ -166,7 +166,9 @@ impl FallbackGroup {
@@ -14,7 +14,7 @@ index 6fc65e1..433ce3a 100644
          let mut fallback: Option<Arc<dyn Proxy>> = None;
          for p in &self.static_proxies {
 diff --git a/crates/meow-proxy/src/group/load_balance.rs b/crates/meow-proxy/src/group/load_balance.rs
-index 537a797..a48c731 100644
+index cb9e3f5..e7015cf 100644
 --- a/crates/meow-proxy/src/group/load_balance.rs
 +++ b/crates/meow-proxy/src/group/load_balance.rs
 @@ -232,7 +232,7 @@ impl LoadBalanceGroup {
@@ -27,7 +27,7 @@ index 537a797..a48c731 100644
                  } else {
                      self.counter.load(Ordering::Relaxed)
 diff --git a/crates/meow-proxy/src/group/mod.rs b/crates/meow-proxy/src/group/mod.rs
-index e7eaf4e..6c703d1 100644
+index bb09eed..4956597 100644
 --- a/crates/meow-proxy/src/group/mod.rs
 +++ b/crates/meow-proxy/src/group/mod.rs
 @@ -17,6 +17,29 @@ use std::time::{Duration, Instant};
@@ -60,7 +60,7 @@ index e7eaf4e..6c703d1 100644
  /// Lock-free traffic-use generation shared by automatic proxy groups. A lazy
  /// health-check loop remembers the last generation it probed and sleeps until
  /// another dial increments this counter.
-@@ -401,6 +424,7 @@ struct DialAttempt<'a> {
+@@ -872,6 +895,7 @@ struct DialAttempt<'a> {
      tracker: &'a DialFailureTracker,
      member: &'a Arc<dyn Proxy>,
      deadline: Option<tokio::time::Instant>,
@@ -68,7 +68,7 @@ index e7eaf4e..6c703d1 100644
  }
 
  impl<'a> DialAttempt<'a> {
-@@ -414,6 +438,7 @@ impl<'a> DialAttempt<'a> {
+@@ -885,6 +909,7 @@ impl<'a> DialAttempt<'a> {
              tracker,
              member,
              deadline: meow_common::dial::dial_deadline(),
@@ -76,7 +76,7 @@ index e7eaf4e..6c703d1 100644
          }
      }
 
-@@ -440,6 +465,9 @@ impl<'a> DialAttempt<'a> {
+@@ -911,6 +936,9 @@ impl<'a> DialAttempt<'a> {
              })
              .await;
          self.deadline = None;
@@ -86,7 +86,7 @@ index e7eaf4e..6c703d1 100644
          match &result {
              Ok(_) => self.tracker.on_success(),
              Err(err) if front_failed => debug!(
-@@ -462,9 +490,10 @@ impl<'a> DialAttempt<'a> {
+@@ -933,9 +961,10 @@ impl<'a> DialAttempt<'a> {
 
  impl Drop for DialAttempt<'_> {
      fn drop(&mut self) {
@@ -100,7 +100,7 @@ index e7eaf4e..6c703d1 100644
          {
              let err = MeowError::Io(std::io::Error::new(
                  std::io::ErrorKind::TimedOut,
-@@ -487,7 +516,7 @@ pub(super) fn front_hop_target(
+@@ -958,7 +987,7 @@ pub(super) fn front_hop_target(
      dial: bool,
  ) -> Option<ChainTarget> {
      let hop = crate::dialer::front_hop_for(metadata)?;
@@ -109,7 +109,7 @@ index e7eaf4e..6c703d1 100644
          if let Some(owner) = &hop.owner {
              health.note_owner(&hop.target, owner);
          }
-@@ -578,7 +607,7 @@ pub(super) fn watch_front_hop(
+@@ -1044,7 +1073,7 @@ pub(super) fn watch_front_hop(
      target: ChainTarget,
      member: &Arc<dyn Proxy>,
  ) -> Box<dyn ProxyConn> {

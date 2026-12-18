@@ -9,7 +9,7 @@ diff --git a/crates/meow-dns/src/client.rs b/crates/meow-dns/src/client.rs
  use std::collections::{hash_map::Entry, HashMap, HashSet};
  use std::future::Future;
  use std::io;
-@@ -2783,7 +2784,10 @@
+@@ -3127,7 +3128,10 @@
  async fn write_lp<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {
      let len =
          u16::try_from(payload.len()).map_err(|_| io::Error::other("dns message too large"))?;

@@ -81,6 +81,12 @@ controller is required. Explicit `external-controller` overrides can still
 serve the upstream API. Resource loading, providers, probes and routing reuse
 Meow implementations.
 
+Meow serves the entire `external-ui` directory at `/ui/` without controller
+authentication. Use a dedicated directory containing only public dashboard
+files. Relative paths resolve against the profile base directory (`-d` for the
+CLI). If the root has no `index.html`, `external-ui-name` selects a default
+subdirectory. A missing root falls back to the built-in panel.
+
 ## Compatibility facade
 
 The Rust AAR preserves META's existing `Completion`, `FetchCallback`,

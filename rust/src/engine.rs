@@ -291,7 +291,14 @@ async fn start_config(
         rule_provider_refresh: rule_refresh,
         proxy_provider_refresh: proxy_refresh,
         listeners: named,
-        external_ui: config.api.external_ui,
+        external_ui: config
+            .api
+            .external_ui
+            .filter(|root| root.is_dir())
+            .map(|root| meow_api::ExternalUiConfig {
+                root,
+                default_subdir: config.api.external_ui_name,
+            }),
         traffic_feed: Default::default(),
         dns_server: dns_handle,
         ntp_reconcile: None,

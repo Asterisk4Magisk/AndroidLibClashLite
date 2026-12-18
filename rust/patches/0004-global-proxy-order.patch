@@ -1,8 +1,8 @@
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index a08b7b2..db2b723 100644
+index a9a9890..7488b7e 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -4617,72 +4617,48 @@ fn build_proxy_layer(
+@@ -4666,72 +4666,48 @@ fn build_proxy_layer(
          ));
      }
 
@@ -135,7 +135,7 @@ index 9dc475f..7c790e8 100644
 
  /// Issue #533: the match-loop signal adapters register as real built-ins,
 diff --git a/crates/meow-proxy/src/group/selector.rs b/crates/meow-proxy/src/group/selector.rs
-index c2b5c30..cba8100 100644
+index 8b05197..bce63aa 100644
 --- a/crates/meow-proxy/src/group/selector.rs
 +++ b/crates/meow-proxy/src/group/selector.rs
 @@ -12,7 +12,9 @@ pub struct SelectorGroup {
