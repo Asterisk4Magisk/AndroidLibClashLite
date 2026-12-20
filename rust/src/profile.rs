@@ -184,7 +184,6 @@ pub fn prepare(
     if default_dns {
         *dns = serde_yaml::from_str(include_str!("../resources/android-default-dns.yaml"))?;
     }
-    dns["store-fake-ip"] = true.into();
     if append || default_dns {
         let servers = dns
             .as_mapping_mut()
@@ -311,7 +310,7 @@ mod tests {
         assert_eq!(value["mode"], "global");
         assert_eq!(value["tun"]["enable"], false);
         assert_eq!(value["dns"]["nameserver"][1], "system://");
-        assert_eq!(value["dns"]["store-fake-ip"], true);
+        assert_eq!(value["dns"]["store-fake-ip"], false);
         assert!(Path::new(result["providers"][0]["path"].as_str().unwrap())
             .starts_with(directory.path().join("providers")));
         let defaults = prepare(

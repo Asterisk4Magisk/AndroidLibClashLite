@@ -22,7 +22,6 @@ var processors = []processor{
 	patchExternalController, // must before patchOverride, so we only apply ExternalController in Override settings
 	patchOverride,
 	patchGeneral,
-	patchProfile,
 	patchDns,
 	patchTun,
 	patchListeners,
@@ -56,12 +55,6 @@ func patchGeneral(cfg *config.RawConfig, profileDir string) error {
 	if cfg.ExternalController != "" || cfg.ExternalControllerTLS != "" {
 		cfg.ExternalUI = profileDir + "/ui"
 	}
-
-	return nil
-}
-
-func patchProfile(cfg *config.RawConfig, _ string) error {
-	cfg.Profile.StoreFakeIP = true
 
 	return nil
 }

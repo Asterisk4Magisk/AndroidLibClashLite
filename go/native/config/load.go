@@ -15,6 +15,7 @@ import (
 	"cfa/native/dnsevents"
 
 	"github.com/metacubex/mihomo/common/yaml"
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -110,6 +111,8 @@ func applyProfile(path string, rawCfg *config.RawConfig, err error, apply func(*
 
 	logDns(rawCfg)
 
+	// The next pool checks the saved cursor while parsing the new profile.
+	resolver.StoreFakePoolState()
 	cfg, err := Parse(rawCfg)
 	if err != nil {
 		log.Errorln("Load %s: %s", path, err.Error())
@@ -128,6 +131,8 @@ func applyProfile(path string, rawCfg *config.RawConfig, err error, apply func(*
 }
 
 func LoadDefault() {
+	// JNI reset replaces the resolver without going through executor.Shutdown.
+	resolver.StoreFakePoolState()
 	cfg, err := config.Parse([]byte{})
 	if err != nil {
 		panic(err.Error())
