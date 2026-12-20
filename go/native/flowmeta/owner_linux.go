@@ -7,6 +7,7 @@ package flowmeta
 
 /*
 #include "owner_diag.h"
+#include <linux/rtnetlink.h>
 */
 import "C"
 
@@ -18,6 +19,40 @@ import (
 	"syscall"
 	"unsafe"
 )
+
+// Subscribe before taking the first snapshot. The socket lives alongside
+// the diagnostic sockets and only queues address change notifications.
+var addressEvents = sync.OnceValue(func() int {
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, syscall.NETLINK_ROUTE)
+	if err != nil {
+		return -1
+	}
+	groups := uint32(C.RTMGRP_IPV4_IFADDR | C.RTMGRP_IPV6_IFADDR)
+	if syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK, Groups: groups}) != nil {
+		syscall.Close(fd)
+		return -1
+	}
+	return fd
+})
+
+var addressMu sync.Mutex
+var addresses map[netip.Addr]bool
+
+func localAddresses() map[netip.Addr]bool {
+	fd := addressEvents()
+	if fd < 0 {
+		return readLocalAddresses()
+	}
+	addressMu.Lock()
+	defer addressMu.Unlock()
+	// Any notification or read error (including queue overflow) invalidates
+	// the whole snapshot. Never cache a socket owner or a failed refresh.
+	var event [1]byte
+	if _, err := syscall.Read(fd, event[:]); err != syscall.EAGAIN || addresses == nil {
+		addresses = readLocalAddresses()
+	}
+	return addresses
+}
 
 type socketQuery struct {
 	sync.Mutex

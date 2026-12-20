@@ -10,6 +10,10 @@ import (
 	"net/netip"
 )
 
+func localAddresses() map[netip.Addr]bool {
+	return readLocalAddresses()
+}
+
 func FindSocket(string, netip.AddrPort, netip.AddrPort) (uint32, uint32, error) {
 	return 0, 0, errors.New("socket diag unavailable")
 }

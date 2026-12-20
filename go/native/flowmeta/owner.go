@@ -18,32 +18,44 @@ import (
 
 var errAmbiguousOwner = errors.New("ambiguous socket owner")
 
+func UsesLegacyProcFS() bool {
+	return androidAPILevel > 0 && androidAPILevel < 29
+}
+
 // FindUID selects procfs only on Android before API 29. Newer systems use
 // socket diagnostics and return its errors without retrying through procfs.
 func FindUID(network string, source, destination netip.AddrPort) (int, error) {
+	uid, _, err := FindOwner(network, source, destination)
+	return uid, err
+}
+
+// FindOwner also retains the socket inode for a later PROCESS-PATH rule.
+// The legacy Android table lookup only reports the UID.
+func FindOwner(network string, source, destination netip.AddrPort) (int, uint32, error) {
 	if network != "tcp" && network != "udp" {
-		return -1, errors.New("invalid network")
+		return -1, 0, errors.New("invalid network")
 	}
 	if !source.IsValid() || !destination.IsValid() {
-		return -1, errors.New("invalid socket address")
+		return -1, 0, errors.New("invalid socket address")
 	}
 	// A wildcard UDP socket can only own traffic originating on this device.
 	// Forwarded hotspot clients may use the same port as a local application.
 	if !localSource(source.Addr()) {
-		return -1, errors.New("source is not local")
+		return -1, 0, errors.New("source is not local")
 	}
 	sourceAddr := netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 	destinationAddr := netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
-	if androidAPILevel > 0 && androidAPILevel < 29 {
-		return findUIDInTables(network, sourceAddr, destinationAddr, func(path string) (io.ReadCloser, error) {
+	if UsesLegacyProcFS() {
+		uid, err := findUIDInTables(network, sourceAddr, destinationAddr, func(path string) (io.ReadCloser, error) {
 			return os.Open(path)
 		})
+		return uid, 0, err
 	}
-	uid, _, err := FindSocket(network, sourceAddr, destinationAddr)
+	uid, inode, err := FindSocket(network, sourceAddr, destinationAddr)
 	if err != nil {
-		return -1, err
+		return -1, 0, err
 	}
-	return int(uid), nil
+	return int(uid), inode, nil
 }
 
 func findUIDInTables(network string, source, destination netip.AddrPort, open func(string) (io.ReadCloser, error)) (int, error) {
@@ -134,15 +146,21 @@ func localSource(source netip.Addr) bool {
 	if source.IsLoopback() {
 		return true
 	}
+	return localAddresses()[source.Unmap()]
+}
+
+func readLocalAddresses() map[netip.Addr]bool {
 	addresses, err := net.InterfaceAddrs()
 	if err != nil {
-		return false
+		return nil
 	}
+	local := make(map[netip.Addr]bool, len(addresses))
 	for _, address := range addresses {
-		prefix, err := netip.ParsePrefix(address.String())
-		if err == nil && prefix.Addr().Unmap() == source.Unmap() {
-			return true
+		if network, ok := address.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(network.IP); ok {
+				local[ip.Unmap()] = true
+			}
 		}
 	}
-	return false
+	return local
 }

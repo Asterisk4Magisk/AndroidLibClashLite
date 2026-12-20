@@ -16,7 +16,7 @@ mod packages;
 mod socket_owner;
 
 pub(crate) fn needs_owner(tunnel: &meow_tunnel::Tunnel) -> bool {
-    demand::needed(tunnel) != demand::Demand::None
+    demand::needed(tunnel)
 }
 
 struct Callbacks {
@@ -88,21 +88,15 @@ pub async fn lookup_bridge(
     destination: SocketAddr,
     uid: Option<u32>,
 ) -> Option<Owner> {
-    let demand = demand::needed(tunnel);
-    if demand == demand::Demand::None || (uid.is_some() && demand == demand::Demand::Uid) {
+    if !needs_owner(tunnel) {
         return None;
     }
+    // UID rules also need the package for /connections. Reuse the bridge UID
+    // when present so neither VPN nor ROOT queries the relay socket.
     let callbacks = CALLBACKS.read().clone();
     if let Some(callbacks) = callbacks {
         return tokio::task::spawn_blocking(move || {
-            if demand == demand::Demand::Uid {
-                Some(Owner {
-                    uid: callbacks.uid(protocol, source, destination).ok()?,
-                    package: None,
-                })
-            } else {
-                callbacks.owner(protocol, source, destination, uid).ok()
-            }
+            callbacks.owner(protocol, source, destination, uid).ok()
         })
         .await
         .ok()
@@ -122,21 +116,42 @@ pub async fn lookup_bridge(
         };
         return Some(Owner { uid, package });
     }
-    if unsafe { libc::geteuid() } != 0 || !is_local_source(source.ip()) {
+    if unsafe { libc::geteuid() } != 0 {
         return None;
     }
-    tokio::task::spawn_blocking(move || {
-        let uid = socket_owner::lookup(protocol == IPPROTO_UDP, source, destination)?;
-        Some(Owner {
-            uid,
-            package: (demand == demand::Demand::Process)
-                .then(|| packages::lookup(uid))
-                .flatten(),
-        })
+    tokio::task::spawn_blocking(move || lookup_local(protocol == IPPROTO_UDP, source, destination))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(unix)]
+fn lookup_local(udp: bool, source: SocketAddr, destination: SocketAddr) -> Option<Owner> {
+    if !is_local_source(source.ip()) {
+        return None;
+    }
+    let uid = socket_owner::lookup(udp, source, destination)?;
+    Some(Owner {
+        uid,
+        package: packages::lookup(uid),
     })
-    .await
-    .ok()
-    .flatten()
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn lookup_tproxy(
+    network: meow_common::Network,
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> Option<meow_common::process_lookup::ProcessInfo> {
+    if is_installed() || unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let owner = lookup_local(network == meow_common::Network::Udp, source, destination)?;
+    Some(meow_common::process_lookup::ProcessInfo {
+        uid: Some(owner.uid),
+        name: owner.package.map(|s| s.to_string()).unwrap_or_default(),
+        ..Default::default()
+    })
 }
 
 pub async fn lookup(protocol: i32, source: SocketAddr, destination: SocketAddr) -> Option<Owner> {

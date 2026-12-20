@@ -146,6 +146,8 @@ fn start_inner(
     meow_common::set_home_dir(PathBuf::from(home));
     meow_config::set_offline_validate(false);
     meow_api::set_listener_gate(crate::listeners::supported);
+    #[cfg(target_os = "android")]
+    let _ = meow_common::process_lookup::TPROXY_LOOKUP.set(crate::platform::lookup_tproxy);
     crate::logging::capture();
     let result = crate::get_runtime().block_on(async {
         let config = meow_config::build_config(raw, Some(Path::new(base))).await?;

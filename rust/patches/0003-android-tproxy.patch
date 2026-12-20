@@ -1,3 +1,34 @@
+diff --git a/crates/meow-common/src/metadata.rs b/crates/meow-common/src/metadata.rs
+index 42265f7..296afee 100644
+--- a/crates/meow-common/src/metadata.rs
++++ b/crates/meow-common/src/metadata.rs
+@@ -462,5 +462,5 @@
+     /// per-match extras are dropped.
+     pub fn pure(&self) -> Self {
+-        Self {
++        let mut snapshot = Self {
+             network: self.network,
+             conn_type: self.conn_type,
+@@ -489,5 +489,18 @@
+             // reuses an `always` scan (miss included) instead of rescanning.
+             flow_lookup: Arc::clone(&self.flow_lookup),
+-        }
++        };
++        // Android TPROXY strict lookups populate the matcher's shared memo.
++        // Report the result without another scan or changing the routed metadata.
++        if cfg!(target_os = "android")
++            && self.conn_type == ConnType::TProxy
++            && self.uid.is_none()
++            && self.process.is_empty()
++        {
++            if let Some(Some(owner)) = self.flow_lookup.process_outcome() {
++                snapshot.uid = owner.uid;
++                snapshot.process = owner.name.as_str().into();
++            }
++        }
++        snapshot
+     }
+ }
 diff --git a/crates/meow-common/src/process_lookup.rs b/crates/meow-common/src/process_lookup.rs
 index 9e3e63e..5462c7e 100644
 --- a/crates/meow-common/src/process_lookup.rs
@@ -20,7 +51,25 @@ index 9e3e63e..5462c7e 100644
  }
 
  #[derive(Debug, Clone, Default)]
-@@ -726,7 +728,16 @@ mod platform {
+@@ -72,4 +74,9 @@ pub struct ProcessInfo {
+     pub uid: Option<u32>,
+ }
++
++#[cfg(target_os = "android")]
++pub type TproxyLookup = fn(Network, SocketAddr, SocketAddr) -> Option<ProcessInfo>;
++#[cfg(target_os = "android")]
++pub static TPROXY_LOOKUP: OnceLock<TproxyLookup> = OnceLock::new();
+
+ /// Look up the process that owns the socket bound to `local_addr`. `local_addr`
+@@ -234,4 +241,7 @@
+ #[derive(Debug, Default)]
+ pub struct FlowLookup {
++    /// Preserve the kernel tuple across sniffing and fake-IP rewrites.
++    #[cfg(target_os = "android")]
++    pub tproxy_destination: OnceLock<SocketAddr>,
+     /// `None` until a scan ran; `Some(None)` records the miss.
+     process: OnceLock<Option<ProcessInfo>>,
+@@ -726,7 +736,16 @@ mod platform {
      }
  }
 
@@ -482,7 +531,15 @@ index 37c7f95..1dd9dec 100644
          if let Some(udp_ingresses) = prepared.udp_ingresses {
              let udp_tunnel = self.tunnel.clone();
              let udp_timeout = self.udp_timeout;
-@@ -1150,7 +1150,7 @@ mod tests {
+@@ -817,5 +817,7 @@
+         in_port: listen_addr.port(),
+         ..Default::default()
+     };
++    #[cfg(target_os = "android")]
++    let _ = metadata.flow_lookup.tproxy_destination.set(orig_dst);
+     // The named listener's `proxy:`/`rule:` override stamps before the
+     // sniff and the route scan (upstream Additions order).
+@@ -1150,7 +1152,7 @@ mod tests {
      ///
      /// Also pins the startup-log disclosure ("external firewall management")
      /// that the Docker harness greps for (`tests/tproxy-docker/guest-init.sh`).
@@ -531,7 +588,15 @@ index d180a1b..d0ffa3b 100644
  pub(super) mod flow {
      use std::future::Future;
      use std::io;
-@@ -399,7 +399,7 @@ pub(super) mod flow {
+@@ -208,5 +208,7 @@ pub(super) mod flow {
+             in_port,
+             ..Default::default()
+         };
++        #[cfg(target_os = "android")]
++        let _ = metadata.flow_lookup.tproxy_destination.set(orig_dst);
+         // The named listener's `proxy:`/`rule:` override stamps before
+         // the fake-IP guard and the route scan (upstream Additions order)
+@@ -399,7 +401,7 @@ pub(super) mod flow {
      }
  }
 
@@ -586,3 +651,34 @@ index 9edb0b8..6316510 100644
      feature = "listener-wireguard",
  ))]
  impl Drop for AbortOnDrop {
+diff --git a/crates/meow-rules/src/uid.rs b/crates/meow-rules/src/uid.rs
+index 44b8ab2..0bfa422 100644
+--- a/crates/meow-rules/src/uid.rs
++++ b/crates/meow-rules/src/uid.rs
+@@ -71,6 +71,5 @@
+     fn should_find_process(&self) -> bool {
+-        // UID matching is Linux-only by policy (the parse-time Class B
+-        // warn); off Linux the rule is dead, so demanding a process-table
+-        // walk per connection would be pure cost (#625).
+-        cfg!(target_os = "linux")
++        // Android TPROXY needs the same lazy lookup as Linux. VPN and
++        // bridge inbounds already record their lookup in the flow memo.
++        cfg!(any(target_os = "linux", target_os = "android"))
+     }
+diff --git a/crates/meow-tunnel/src/tunnel.rs b/crates/meow-tunnel/src/tunnel.rs
+--- a/crates/meow-tunnel/src/tunnel.rs
++++ b/crates/meow-tunnel/src/tunnel.rs
+@@ -1284,4 +1284,13 @@
+         }
+         let local = std::net::SocketAddr::new(src_ip, metadata.src_port);
++        #[cfg(target_os = "android")]
++        if let Some(&destination) = metadata.flow_lookup.tproxy_destination.get() {
++            let lookup = *meow_common::process_lookup::TPROXY_LOOKUP.get()?;
++            let network = metadata.network;
++            return tokio::task::spawn_blocking(move || lookup(network, local, destination))
++                .await
++                .ok()
++                .flatten();
++        }
+         meow_common::find_process_async(metadata.network, local).await
+     }

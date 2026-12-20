@@ -20,7 +20,48 @@ func init() {
 	flowOwnerResolver = resolveFlowOwner
 }
 
-func resolveFlowOwner(metadata *C.Metadata) {
+func resolveFlowOwner(metadata *C.Metadata) (func(), bool) {
+	if _, bridged := metadata.RawSrcAddr.(interface{ FlowUID() uint32 }); bridged {
+		resolveBridgeOwner(metadata)
+		return nil, true
+	}
+	if metadata.Type != C.TPROXY || features.CMFA || os.Geteuid() != 0 || flowmeta.UsesLegacyProcFS() {
+		return nil, false
+	}
+	// The routed destination can already be a sniffed domain or a resolved
+	// fake IP. Use the endpoint captured by the listener for socket ownership.
+	dst, ok := metadata.RawDstAddr.(interface{ AddrPort() netip.AddrPort })
+	if !ok {
+		return nil, true
+	}
+	src := netip.AddrPortFrom(metadata.SrcIP, metadata.SrcPort)
+	owner, inode, err := flowmeta.FindOwner(metadata.NetWork.String(), src, dst.AddrPort())
+	if err != nil {
+		return nil, true
+	}
+	uid := uint32(owner)
+	metadata.Uid = uid
+	metadata.Process, _ = FindPackageName(metadata)
+	if metadata.Process == "" {
+		metadata.Process = flowPackages.Lookup(uid)
+	}
+	// Only path rules and name rules for unmapped native processes need
+	// procfs. Keep Android's original UID fallback if the socket has closed.
+	return func() {
+		path, err := resolveProcessNameByProcSearch(inode, uid)
+		if err != nil && uid != 0 {
+			path, err = resolveProcessNameByUID(uid)
+		}
+		if err == nil {
+			metadata.ProcessPath = path
+			if metadata.Process == "" {
+				metadata.Process = path
+			}
+		}
+	}, true
+}
+
+func resolveBridgeOwner(metadata *C.Metadata) {
 	// The embedded VPN path uses platform callbacks and never reads ROOT files.
 	if features.CMFA {
 		if name, err := FindPackageName(metadata); err == nil {

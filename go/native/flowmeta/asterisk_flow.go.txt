@@ -5,15 +5,14 @@ package process
 
 import C "github.com/metacubex/mihomo/constant"
 
-var flowOwnerResolver func(*C.Metadata)
+var flowOwnerResolver func(*C.Metadata) (func(), bool)
 
-// Bridge ownership must never fall through to a lookup of the relay socket.
-func AsteriskFlowOwner(metadata *C.Metadata) bool {
-	if _, ok := metadata.RawSrcAddr.(interface{ FlowUID() uint32 }); !ok {
-		return false
-	}
+// AsteriskFlowOwner returns an optional path lookup and whether attribution
+// is complete. Bridge flows must never fall through to the relay socket.
+func AsteriskFlowOwner(metadata *C.Metadata) (func(), bool) {
 	if flowOwnerResolver != nil {
-		flowOwnerResolver(metadata)
+		return flowOwnerResolver(metadata)
 	}
-	return true
+	_, bridged := metadata.RawSrcAddr.(interface{ FlowUID() uint32 })
+	return nil, bridged
 }

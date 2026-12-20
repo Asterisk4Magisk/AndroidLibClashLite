@@ -7,23 +7,17 @@ use parking_lot::RwLock;
 use std::sync::{Arc, Weak};
 
 type Rules = Vec<Box<dyn Rule>>;
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Demand {
-    None,
-    Uid,
-    Process,
-}
-static RULES: RwLock<Option<(Weak<Rules>, Demand)>> = RwLock::new(None);
+static RULES: RwLock<Option<(Weak<Rules>, bool)>> = RwLock::new(None);
 
-pub(super) fn needed(tunnel: &Tunnel) -> Demand {
+pub(super) fn needed(tunnel: &Tunnel) -> bool {
     match tunnel.process_lookup_mode() {
-        ProcessLookupMode::Off => return Demand::None,
-        ProcessLookupMode::Always => return Demand::Process,
+        ProcessLookupMode::Off => return false,
+        ProcessLookupMode::Always => return true,
         ProcessLookupMode::Strict => {}
     }
     let inner = tunnel.inner();
     if !matches!(*inner.mode.read(), TunnelMode::Rule) {
-        return Demand::None;
+        return false;
     }
     let rules = Arc::clone(&inner.route.read().rules);
     if let Some((previous, needed)) = &*RULES.read() {
@@ -36,20 +30,17 @@ pub(super) fn needed(tunnel: &Tunnel) -> Demand {
     }
     // Providers and compound rules may change their process requirements
     // without replacing the route. Conservatively enrich those flows.
-    let needed = rules
-        .iter()
-        .map(|rule| match rule.rule_type() {
-            RuleType::Uid => Demand::Uid,
-            RuleType::RuleSet
-            | RuleType::And
-            | RuleType::Or
-            | RuleType::Not
-            | RuleType::SubRule => Demand::Process,
-            _ if rule.should_find_process() => Demand::Process,
-            _ => Demand::None,
-        })
-        .max()
-        .unwrap_or(Demand::None);
+    let needed = rules.iter().any(|rule| {
+        matches!(
+            rule.rule_type(),
+            RuleType::Uid
+                | RuleType::RuleSet
+                | RuleType::And
+                | RuleType::Or
+                | RuleType::Not
+                | RuleType::SubRule
+        ) || rule.should_find_process()
+    });
     *RULES.write() = Some((Arc::downgrade(&rules), needed));
     needed
 }

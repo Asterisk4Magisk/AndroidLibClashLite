@@ -80,9 +80,27 @@ func (m *Metadata) SourceValid() bool {''')
     for protocol in ('vless', 'vmess'):
         patch(f'adapter/outbound/{protocol}.go', 'utils.GlobalID(metadata.SourceAddress())',
               'utils.GlobalID(metadata.UDPSourceKey())')
+    # UDP already retains the original destination. Capture TCP's before
+    # sniffing or fake-IP resolution can replace it.
+    patch('adapter/inbound/socket.go', '\tmetadata.Type = source\n',
+          '\tmetadata.Type = source\n'
+          '\tif source == C.TPROXY {\n\t\tmetadata.RawDstAddr = conn.LocalAddr()\n\t}\n')
+    patch('constant/rule.go', '\tFindProcess   func()\n',
+          '\tFindProcess   func()\n\tFindProcessPath func()\n')
+    patch('tunnel/tunnel.go', '\thelper := C.RuleMatchHelper{\n',
+          '\tvar lookupPath func()\n\thelper := C.RuleMatchHelper{\n'
+          '\t\tFindProcessPath: func() {\n'
+          '\t\t\tif lookupPath != nil {\n\t\t\t\tlookupPath()\n\t\t\t\tlookupPath = nil\n\t\t\t}\n\t\t},\n')
     patch('tunnel/tunnel.go', '\t\t\t\tattemptProcessLookup = false\n',
           '\t\t\t\tattemptProcessLookup = false\n'
-          '\t\t\t\tif process.AsteriskFlowOwner(metadata) {\n\t\t\t\t\treturn\n\t\t\t\t}\n')
+          '\t\t\t\tif path, handled := process.AsteriskFlowOwner(metadata); handled {\n'
+          '\t\t\t\t\tlookupPath = path\n\t\t\t\t\treturn\n\t\t\t\t}\n')
+    patch('rules/common/process.go', '\t\ttarget = metadata.Process\n',
+          '\t\tif metadata.Process == "" && helper.FindProcessPath != nil {\n'
+          '\t\t\thelper.FindProcessPath()\n\t\t}\n\t\ttarget = metadata.Process\n')
+    patch('rules/common/process.go', '\t\ttarget = metadata.ProcessPath\n',
+          '\t\tif helper.FindProcessPath != nil {\n'
+          '\t\t\thelper.FindProcessPath()\n\t\t}\n\t\ttarget = metadata.ProcessPath\n')
     patch('rules/common/uid.go', 'import (', 'import (\n\t"cfa/native/flowmeta"\n')
     patch('rules/common/uid.go', '\tif helper.FindProcess != nil {',
           '\t_, bridged := metadata.RawSrcAddr.(interface{ FlowUID() uint32 })\n'
