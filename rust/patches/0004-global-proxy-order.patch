@@ -1,8 +1,8 @@
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index a9a9890..7488b7e 100644
+index ba39ed8..b5fc861 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -4666,72 +4666,48 @@ fn build_proxy_layer(
+@@ -4728,72 +4728,48 @@ fn build_proxy_layer(
          ));
      }
 
@@ -107,10 +107,10 @@ index a9a9890..7488b7e 100644
      // Whether `GLOBAL` is the auto-created all-registry selector or a declared
      // group changes what a `dialer-proxy: GLOBAL` edge can reach.
 diff --git a/crates/meow-config/tests/config_persistence_test.rs b/crates/meow-config/tests/config_persistence_test.rs
-index 9dc475f..7c790e8 100644
+index b339b59..bd7d408 100644
 --- a/crates/meow-config/tests/config_persistence_test.rs
 +++ b/crates/meow-config/tests/config_persistence_test.rs
-@@ -349,12 +349,17 @@ rules:
+@@ -350,12 +350,17 @@ rules:
 
      assert_eq!(global.current().as_deref(), Some("Proxies"));
      let members = global.members().expect("GLOBAL selector members");
@@ -135,13 +135,13 @@ index 9dc475f..7c790e8 100644
 
  /// Issue #533: the match-loop signal adapters register as real built-ins,
 diff --git a/crates/meow-proxy/src/group/selector.rs b/crates/meow-proxy/src/group/selector.rs
-index 8b05197..bce63aa 100644
+index bd88d3e..66adc56 100644
 --- a/crates/meow-proxy/src/group/selector.rs
 +++ b/crates/meow-proxy/src/group/selector.rs
-@@ -12,7 +12,9 @@ pub struct SelectorGroup {
-     name: SmolStr,
+@@ -13,7 +13,9 @@ pub struct SelectorGroup {
      static_proxies: Vec<Arc<dyn Proxy>>,
      provider_slots: Vec<ProviderSlot>,
+     provider_usage: Vec<Arc<super::ProviderUsage>>,
 -    /// Name of the currently selected proxy; `None` means use the first.
 +    /// Optional fallback independent of member display order.
 +    default_proxy: Option<Arc<dyn Proxy>>,
@@ -149,23 +149,23 @@ index 8b05197..bce63aa 100644
      /// (Upstream prefers a `COMPATIBLE` member as the initial default;
      /// we keep the simpler first-member default — COMPATIBLE dials like
      /// DIRECT either way, so the divergence is cosmetic.)
-@@ -29,6 +31,7 @@ impl SelectorGroup {
-             name: SmolStr::from(name),
+@@ -31,6 +33,7 @@ impl SelectorGroup {
              static_proxies: proxies,
              provider_slots: Vec::new(),
+             provider_usage: Vec::new(),
 +            default_proxy: None,
              selected: RwLock::new(None),
              store: None,
              health: ProxyHealth::new(),
-@@ -45,6 +48,7 @@ impl SelectorGroup {
-             name: SmolStr::from(name),
+@@ -48,6 +51,7 @@ impl SelectorGroup {
              static_proxies: proxies,
              provider_slots: slots,
+             provider_usage: Vec::new(),
 +            default_proxy: None,
              selected: RwLock::new(None),
              store: None,
              health: ProxyHealth::new(),
-@@ -52,6 +56,19 @@ impl SelectorGroup {
+@@ -55,6 +59,19 @@ impl SelectorGroup {
          }
      }
 
@@ -185,7 +185,7 @@ index 8b05197..bce63aa 100644
      /// Attach the epoch-fenced persistence writer. The saved choice is
      /// not copied out here: `selected_proxy` asks the store lazily, so
      /// the group serves the exact map the backing's `commit` adopts —
-@@ -114,10 +131,10 @@ impl SelectorGroup {
+@@ -124,10 +141,10 @@ impl SelectorGroup {
 
      /// Resolve `selected` to an `Arc<dyn Proxy>` without allocating a unified
      /// `Vec`. Walks `static_proxies` then provider slots; falls back to the
@@ -198,7 +198,7 @@ index 8b05197..bce63aa 100644
          if let Some(name) = sel {
              for p in &self.static_proxies {
                  if first_any.is_none() {
-@@ -140,6 +157,9 @@ impl SelectorGroup {
+@@ -150,6 +167,9 @@ impl SelectorGroup {
              }
              return first_any;
          }

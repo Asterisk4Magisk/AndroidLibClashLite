@@ -21,7 +21,7 @@ index 34db85a..28948db 100644
              inner.pre_handle_metadata(&mut metadata),
              meow_tunnel::PreHandleVerdict::Drop
 diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
-index 8f36f00..619856d 100644
+index 479df5e..f79a1e4 100644
 --- a/crates/meow-listener/src/lib.rs
 +++ b/crates/meow-listener/src/lib.rs
 @@ -7,6 +7,9 @@

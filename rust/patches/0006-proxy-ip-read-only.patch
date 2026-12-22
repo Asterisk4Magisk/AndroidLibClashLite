@@ -1,8 +1,8 @@
 diff --git a/crates/meow-proxy/src/group/fallback.rs b/crates/meow-proxy/src/group/fallback.rs
-index e6718c6..40e5a37 100644
+index 28418d9..40004ba 100644
 --- a/crates/meow-proxy/src/group/fallback.rs
 +++ b/crates/meow-proxy/src/group/fallback.rs
-@@ -166,7 +166,9 @@ impl FallbackGroup {
+@@ -182,7 +182,9 @@ impl FallbackGroup {
              // observed dead, but leaves the persistent cache untouched —
              // here the `""` sentinel suppresses this generation's view of
              // the stored pin without rewriting the file.
@@ -14,10 +14,10 @@ index e6718c6..40e5a37 100644
          let mut fallback: Option<Arc<dyn Proxy>> = None;
          for p in &self.static_proxies {
 diff --git a/crates/meow-proxy/src/group/load_balance.rs b/crates/meow-proxy/src/group/load_balance.rs
-index cb9e3f5..e7015cf 100644
+index db6b4c9..0574784 100644
 --- a/crates/meow-proxy/src/group/load_balance.rs
 +++ b/crates/meow-proxy/src/group/load_balance.rs
-@@ -232,7 +232,7 @@ impl LoadBalanceGroup {
+@@ -247,7 +247,7 @@ impl LoadBalanceGroup {
                  // `advance=false` is the match-time peek (`Unwrap(metadata,
                  // false)` upstream): round-robin reads the counter without
                  // committing it.
@@ -27,7 +27,7 @@ index cb9e3f5..e7015cf 100644
                  } else {
                      self.counter.load(Ordering::Relaxed)
 diff --git a/crates/meow-proxy/src/group/mod.rs b/crates/meow-proxy/src/group/mod.rs
-index bb09eed..4956597 100644
+index ab2d551..515b1ad 100644
 --- a/crates/meow-proxy/src/group/mod.rs
 +++ b/crates/meow-proxy/src/group/mod.rs
 @@ -17,6 +17,29 @@ use std::time::{Duration, Instant};
@@ -57,10 +57,10 @@ index bb09eed..4956597 100644
 +    }
 +}
 +
- /// Lock-free traffic-use generation shared by automatic proxy groups. A lazy
- /// health-check loop remembers the last generation it probed and sleeps until
- /// another dial increments this counter.
-@@ -872,6 +895,7 @@ struct DialAttempt<'a> {
+ /// Last real use of one lazy provider, shared across all its group views.
+ /// The origin belongs to the provider so paused runtimes have independent clocks.
+ #[doc(hidden)]
+@@ -948,6 +971,7 @@ struct DialAttempt<'a> {
      tracker: &'a DialFailureTracker,
      member: &'a Arc<dyn Proxy>,
      deadline: Option<tokio::time::Instant>,
@@ -68,7 +68,7 @@ index bb09eed..4956597 100644
  }
 
  impl<'a> DialAttempt<'a> {
-@@ -885,6 +909,7 @@ impl<'a> DialAttempt<'a> {
+@@ -961,6 +985,7 @@ impl<'a> DialAttempt<'a> {
              tracker,
              member,
              deadline: meow_common::dial::dial_deadline(),
@@ -76,7 +76,7 @@ index bb09eed..4956597 100644
          }
      }
 
-@@ -911,6 +936,9 @@ impl<'a> DialAttempt<'a> {
+@@ -987,6 +1012,9 @@ impl<'a> DialAttempt<'a> {
              })
              .await;
          self.deadline = None;
@@ -86,7 +86,7 @@ index bb09eed..4956597 100644
          match &result {
              Ok(_) => self.tracker.on_success(),
              Err(err) if front_failed => debug!(
-@@ -933,9 +961,10 @@ impl<'a> DialAttempt<'a> {
+@@ -1009,9 +1037,10 @@ impl<'a> DialAttempt<'a> {
 
  impl Drop for DialAttempt<'_> {
      fn drop(&mut self) {
@@ -100,7 +100,7 @@ index bb09eed..4956597 100644
          {
              let err = MeowError::Io(std::io::Error::new(
                  std::io::ErrorKind::TimedOut,
-@@ -958,7 +987,7 @@ pub(super) fn front_hop_target(
+@@ -1034,7 +1063,7 @@ pub(super) fn front_hop_target(
      dial: bool,
  ) -> Option<ChainTarget> {
      let hop = crate::dialer::front_hop_for(metadata)?;
@@ -109,7 +109,7 @@ index bb09eed..4956597 100644
          if let Some(owner) = &hop.owner {
              health.note_owner(&hop.target, owner);
          }
-@@ -1044,7 +1073,7 @@ pub(super) fn watch_front_hop(
+@@ -1120,7 +1149,7 @@ pub(super) fn watch_front_hop(
      target: ChainTarget,
      member: &Arc<dyn Proxy>,
  ) -> Box<dyn ProxyConn> {
@@ -119,10 +119,10 @@ index bb09eed..4956597 100644
      }
      let carrier = health.carrier(&target).as_deref() == Some(member.name());
 diff --git a/crates/meow-proxy/src/group/urltest.rs b/crates/meow-proxy/src/group/urltest.rs
-index 6fde512..69e26d6 100644
+index fe65288..8771b76 100644
 --- a/crates/meow-proxy/src/group/urltest.rs
 +++ b/crates/meow-proxy/src/group/urltest.rs
-@@ -226,12 +226,16 @@ impl UrlTestGroup {
+@@ -242,12 +242,16 @@ impl UrlTestGroup {
 
          if let Some(bp) = best_proxy.as_ref() {
              if !current_alive || beats_by_tolerance(best_delay, current_delay, self.tolerance) {

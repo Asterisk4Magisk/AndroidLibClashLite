@@ -72,7 +72,7 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
                 };
                 let mut metadata = Metadata {
                     network: Network::Tcp,
-                    conn_type: ConnType::Socks5,
+                    conn_type: ConnType::Tun,
                     in_name: "asterisk-bridge".into(),
                     in_port: address.port(),
                     src_ip: Some(h.source.ip()),
@@ -91,6 +91,7 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
         let mut sessions = HashMap::new();
         let mut packet = vec![0; 65535];
         let mut inbound = Metadata {
+            conn_type: ConnType::Tun,
             in_name: "asterisk-bridge".into(),
             in_port: address.port(),
             ..Default::default()
@@ -130,6 +131,7 @@ pub async fn start(tunnel: Tunnel, address: SocketAddr, token: String) -> Result
 }
 
 async fn apply_identity(tunnel: &Tunnel, metadata: &mut Metadata, header: Header) {
+    metadata.local_origin = meow_common::global_host_addr_cache().contains(header.source.ip());
     metadata.uid = header.uid;
     let protocol = if header.udp {
         crate::platform::IPPROTO_UDP

@@ -1,15 +1,15 @@
 diff --git a/crates/meow-common/src/metadata.rs b/crates/meow-common/src/metadata.rs
-index 42265f7..296afee 100644
+index 79e70c8..f7b40c1 100644
 --- a/crates/meow-common/src/metadata.rs
 +++ b/crates/meow-common/src/metadata.rs
-@@ -462,5 +462,5 @@
+@@ -468,5 +468,5 @@
      /// per-match extras are dropped.
      pub fn pure(&self) -> Self {
 -        Self {
 +        let mut snapshot = Self {
              network: self.network,
              conn_type: self.conn_type,
-@@ -489,5 +489,18 @@
+@@ -497,5 +497,18 @@
              // reuses an `always` scan (miss included) instead of rescanning.
              flow_lookup: Arc::clone(&self.flow_lookup),
 -        }
@@ -30,7 +30,7 @@ index 42265f7..296afee 100644
      }
  }
 diff --git a/crates/meow-common/src/process_lookup.rs b/crates/meow-common/src/process_lookup.rs
-index 9e3e63e..5462c7e 100644
+index 9e3e63e..813ab0b 100644
 --- a/crates/meow-common/src/process_lookup.rs
 +++ b/crates/meow-common/src/process_lookup.rs
 @@ -22,6 +22,7 @@ use std::sync::OnceLock;
@@ -51,7 +51,7 @@ index 9e3e63e..5462c7e 100644
  }
 
  #[derive(Debug, Clone, Default)]
-@@ -72,4 +74,9 @@ pub struct ProcessInfo {
+@@ -70,4 +72,9 @@ pub struct ProcessInfo {
      pub uid: Option<u32>,
  }
 +
@@ -383,10 +383,10 @@ index 1cc6cd8..cea0259 100644
      }
 
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index 4a8ca10..a9a9890 100644
+index d8c1594..ba39ed8 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -1127,7 +1127,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
+@@ -1138,7 +1138,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
  /// `ListenerSpec::TProxy::firewall` serde default: managed firewall rules
  /// stay on when a persisted spec predates the field (issue #563).
  fn default_tproxy_firewall() -> bool {
@@ -395,7 +395,7 @@ index 4a8ca10..a9a9890 100644
  }
 
  /// `ListenerSpec::TProxy::udp_timeout` serde default, in seconds — matches
-@@ -9734,18 +9734,18 @@ fn build_named_listeners(
+@@ -9878,18 +9878,18 @@ fn build_named_listeners(
              "tproxy",
              ListenerSpec::TProxy {
                  sni: global_tproxy_sni,
@@ -424,7 +424,7 @@ index 4a8ca10..a9a9890 100644
              None,
              None,
 diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
-index 2ebd77a..8f36f00 100644
+index f00d704..479df5e 100644
 --- a/crates/meow-listener/src/lib.rs
 +++ b/crates/meow-listener/src/lib.rs
 @@ -64,7 +64,10 @@ pub(crate) mod udp_assoc;
@@ -440,10 +440,10 @@ index 2ebd77a..8f36f00 100644
      feature = "listener-wireguard",
  ))]
 diff --git a/crates/meow-listener/src/tproxy/mod.rs b/crates/meow-listener/src/tproxy/mod.rs
-index 37c7f95..1dd9dec 100644
+index 0677b75..ae5a153 100644
 --- a/crates/meow-listener/src/tproxy/mod.rs
 +++ b/crates/meow-listener/src/tproxy/mod.rs
-@@ -62,10 +62,10 @@ pub struct TProxyListener {
+@@ -63,10 +63,10 @@ pub struct TProxyListener {
 
  /// Abort the UDP multiplexer if the TCP listener frame exits or is
  /// cancelled; otherwise the detached spawn would outlive its listener.
@@ -456,7 +456,7 @@ index 37c7f95..1dd9dec 100644
  impl Drop for AbortUdpTaskOnDrop {
      fn drop(&mut self) {
          self.0.abort();
-@@ -88,7 +88,7 @@ struct Prepared {
+@@ -89,7 +89,7 @@ struct Prepared {
      local_addrs: Option<Arc<HashSet<IpAddr>>>,
      /// Bound transparent UDP ingress socket(s) (Linux `udp: true` only).
      /// The family fan-out is atomic at prepare time.
@@ -465,7 +465,7 @@ index 37c7f95..1dd9dec 100644
      udp_ingresses: Option<udp::UdpIngresses>,
  }
 
-@@ -235,7 +235,7 @@ impl TProxyListener {
+@@ -242,7 +242,7 @@ impl TProxyListener {
          // `FirewallGuard::setup` doubles as the unsupported-platform gate —
          // `firewall: false` must not smuggle a dead listener onto a platform
          // where orig-dest recovery cannot work, so keep the gate explicit.
@@ -474,7 +474,7 @@ index 37c7f95..1dd9dec 100644
          if !self.firewall {
              return Err("transparent proxy is not supported on this platform".into());
          }
-@@ -278,7 +278,7 @@ impl TProxyListener {
+@@ -285,7 +285,7 @@ impl TProxyListener {
                  // recovery can work — on other platforms the external
                  // gate above refuses too, so don't send users down a
                  // dead end.
@@ -483,7 +483,7 @@ index 37c7f95..1dd9dec 100644
                  let e = format!(
                      "{e} — to manage firewall rules externally (no nft/pfctl \
                       required), declare this listener under `listeners:` \
-@@ -298,7 +298,7 @@ impl TProxyListener {
+@@ -305,7 +305,7 @@ impl TProxyListener {
          // the same contract. Binding is atomic: when `[::]` needs both
          // families and one fails, the other socket is dropped with the
          // error return rather than publishing a half-dual-stack listener.
@@ -492,7 +492,7 @@ index 37c7f95..1dd9dec 100644
          let udp_ingresses = if self.udp {
              let sockets = udp::bind_transparent(bound_addr).map_err(
                  |e| -> Box<dyn std::error::Error + Send + Sync> {
-@@ -313,13 +313,13 @@ impl TProxyListener {
+@@ -320,13 +320,13 @@ impl TProxyListener {
          } else {
              None
          };
@@ -510,7 +510,7 @@ index 37c7f95..1dd9dec 100644
          }
 
          // Snapshot the host's interface addresses for the self-target
-@@ -333,7 +333,7 @@ impl TProxyListener {
+@@ -340,7 +340,7 @@ impl TProxyListener {
              bound_addr,
              firewall,
              local_addrs,
@@ -519,7 +519,7 @@ index 37c7f95..1dd9dec 100644
              udp_ingresses,
          });
          Ok(self)
-@@ -368,9 +368,9 @@ impl TProxyListener {
+@@ -375,9 +375,9 @@ impl TProxyListener {
          let _firewall = prepared.firewall;
          let local_addrs = prepared.local_addrs;
 
@@ -531,15 +531,15 @@ index 37c7f95..1dd9dec 100644
          if let Some(udp_ingresses) = prepared.udp_ingresses {
              let udp_tunnel = self.tunnel.clone();
              let udp_timeout = self.udp_timeout;
-@@ -817,5 +817,7 @@
-         in_port: listen_addr.port(),
+@@ -855,5 +855,7 @@
+         local_origin,
          ..Default::default()
      };
 +    #[cfg(target_os = "android")]
 +    let _ = metadata.flow_lookup.tproxy_destination.set(orig_dst);
      // The named listener's `proxy:`/`rule:` override stamps before the
      // sniff and the route scan (upstream Additions order).
-@@ -1150,7 +1152,7 @@ mod tests {
+@@ -1254,7 +1256,7 @@ mod tests {
      ///
      /// Also pins the startup-log disclosure ("external firewall management")
      /// that the Docker harness greps for (`tests/tproxy-docker/guest-init.sh`).
@@ -548,7 +548,7 @@ index 37c7f95..1dd9dec 100644
      #[test]
      fn run_on_external_firewall_accepts_without_setup() {
          #[derive(Clone)]
-@@ -1262,7 +1262,7 @@ mod tests {
+@@ -1366,7 +1366,7 @@ mod tests {
      /// `prepare(A)` then `run_on(socket bound to B)` must hard-error —
      /// the prepared firewall/UDP artifacts would otherwise silently
      /// target a port nothing accepts on (#641 review follow-up).
@@ -557,7 +557,7 @@ index 37c7f95..1dd9dec 100644
      #[test]
      fn run_on_rejects_prepared_addr_mismatch() {
          tokio::runtime::Builder::new_current_thread()
-@@ -1304,7 +1304,7 @@ mod tests {
+@@ -1408,7 +1408,7 @@ mod tests {
      /// The inverse contract on platforms without orig-dest recovery:
      /// `firewall: false` must not smuggle a dead listener up — `run_on`
      /// refuses before accepting (issue #563).
@@ -566,7 +566,7 @@ index 37c7f95..1dd9dec 100644
      #[tokio::test]
      async fn run_on_external_firewall_errors_on_unsupported_platform() {
          let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
-@@ -1339,7 +1339,7 @@ mod tests {
+@@ -1443,7 +1443,7 @@ mod tests {
      /// listener must fail at startup, never silently degrade to TCP-only.
      /// The positive path (transparent socket + flow dispatch) is exercised
      /// by the Docker suite, which requires a Linux container.
@@ -576,7 +576,7 @@ index 37c7f95..1dd9dec 100644
      async fn run_on_udp_rejected_off_linux() {
          let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
 diff --git a/crates/meow-listener/src/tproxy/udp.rs b/crates/meow-listener/src/tproxy/udp.rs
-index d180a1b..d0ffa3b 100644
+index 6d2475d..03dd8c0 100644
 --- a/crates/meow-listener/src/tproxy/udp.rs
 +++ b/crates/meow-listener/src/tproxy/udp.rs
 @@ -5,7 +5,7 @@
@@ -588,14 +588,14 @@ index d180a1b..d0ffa3b 100644
  pub(super) mod flow {
      use std::future::Future;
      use std::io;
-@@ -208,5 +208,7 @@ pub(super) mod flow {
-             in_port,
+@@ -211,5 +211,7 @@ pub(super) mod flow {
+             local_origin,
              ..Default::default()
          };
 +        #[cfg(target_os = "android")]
 +        let _ = metadata.flow_lookup.tproxy_destination.set(orig_dst);
-         // The named listener's `proxy:`/`rule:` override stamps before
-         // the fake-IP guard and the route scan (upstream Additions order)
+         meow_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
+
 @@ -399,7 +401,7 @@ pub(super) mod flow {
      }
  }
@@ -605,7 +605,7 @@ index d180a1b..d0ffa3b 100644
  mod linux {
      use super::flow::{self, SocketPeer, DATAGRAM_BUF, FLOW_QUEUE};
      use meow_common::{Metadata, Network};
-@@ -2256,7 +2256,7 @@ mod linux {
+@@ -2310,7 +2310,7 @@ mod linux {
      }
  }
 
@@ -614,7 +614,7 @@ index d180a1b..d0ffa3b 100644
  pub(super) use linux::{bind_transparent, run_udp, UdpIngresses};
 
  #[cfg(test)]
-@@ -2382,7 +2382,7 @@ mod tests {
+@@ -2438,7 +2438,7 @@ mod tests {
              })
          }
 
@@ -668,7 +668,7 @@ index 44b8ab2..0bfa422 100644
 diff --git a/crates/meow-tunnel/src/tunnel.rs b/crates/meow-tunnel/src/tunnel.rs
 --- a/crates/meow-tunnel/src/tunnel.rs
 +++ b/crates/meow-tunnel/src/tunnel.rs
-@@ -1284,4 +1284,13 @@
+@@ -1337,4 +1337,13 @@
          }
          let local = std::net::SocketAddr::new(src_ip, metadata.src_port);
 +        #[cfg(target_os = "android")]

@@ -39,8 +39,10 @@ Keep this ordering when adding or renumbering patches.
 - `0009-socks5-udp-association.patch` exposes the native SOCKS5 UDP session
   table to authenticated bridge listeners. Both inputs use the same destination
   keys, routing, connection tracking, reply source and idle eviction. The bridge
-  supplies authenticated flow metadata and writes the PROXY v2 reply header
-  directly into the space reserved by the upstream relay.
+  supplies the TUN inbound type before DNS mapping. Native SOCKS5 clients
+  keep their own inbound type and can still resolve FakeIP addresses.
+  The bridge writes the PROXY v2 reply header directly into the space
+  reserved by the upstream relay.
 - `0010-mihomo-delay-probes.patch` uses HEAD for both delay modes and applies
   Mihomo's default status policy to group, provider and API probes.
 - `0011-lazy-ech-dns.patch` defers DNS-backed ECH to the first TLS connection

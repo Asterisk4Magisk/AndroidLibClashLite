@@ -485,7 +485,8 @@ async fn dispatch_tcp(stream: lwip::TcpStream, src_addr: SocketAddr, dst_addr: S
 
     let mut metadata = Metadata {
         network: Network::Tcp,
-        conn_type: ConnType::Inner,
+        conn_type: ConnType::Tun,
+        local_origin: meow_common::global_host_addr_cache().contains(src_addr.ip()),
         src_ip: Some(src_addr.ip()),
         src_port: src_addr.port(),
         dst_ip: Some(dst_addr.ip()),
@@ -575,7 +576,8 @@ async fn dispatch_udp(
 
     let mut metadata = Metadata {
         network: Network::Udp,
-        conn_type: ConnType::Inner,
+        conn_type: ConnType::Tun,
+        local_origin: meow_common::global_host_addr_cache().contains(src.ip()),
         src_ip: Some(src.ip()),
         src_port: src.port(),
         dst_ip: Some(dst.ip()),

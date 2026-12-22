@@ -7,7 +7,7 @@ use crate::proxy_ip_probe::{self, ReloadGuard, RuntimeState};
 use anyhow::{Context, Result};
 use axum::{
     body::{to_bytes, Body},
-    extract::{MatchedPath, Request, State},
+    extract::{ConnectInfo, MatchedPath, Request, State},
     http::{Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -74,10 +74,11 @@ fn restart_fields(
     candidate: &meow_config::raw::RawConfig,
 ) -> Result<Vec<&'static str>> {
     // Compare configured ports, not assigned ephemeral ports in AppState.listeners.
-    let listeners = |raw| -> Result<serde_json::Value> {
+    // Compare the resolved structs directly. Serialization skips client_acl.
+    let listeners = |raw| -> Result<Vec<meow_config::NamedListener>> {
         let mut named = meow_config::resolve_named_listeners(raw)?;
         named.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(serde_json::to_value(named)?)
+        Ok(named)
     };
     let mut fields = Vec::new();
     if listeners(startup)? != listeners(candidate)? {
@@ -114,6 +115,21 @@ fn restart_required(fields: Vec<&str>) -> Response {
 
 async fn extend(State(extension): State<Extension>, mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
+    // The embedded TCP server bypasses Meow's peer-gated listener. Keep only
+    // the public dashboard accessible to remote clients without a secret.
+    if !extension.app.has_secret()
+        && request
+            .extensions()
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| !peer.0.ip().to_canonical().is_loopback())
+        && path != "/ui"
+        && !path.starts_with("/ui/")
+    {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "Controller requires a secret for non-loopback clients",
+        );
+    }
     let method = request.method().clone();
     let custom = path == "/asterisk/auto-switch";
     let capabilities = path == "/asterisk/capabilities";

@@ -78,8 +78,9 @@ starting the ROOT system-DNS observer.
 
 The facade dispatches finite Clash API requests in-process; no loopback
 controller is required. Explicit `external-controller` overrides can still
-serve the upstream API. Resource loading, providers, probes and routing reuse
-Meow implementations.
+serve the upstream API. Without a `secret`, the TCP controller returns HTTP
+401 to non-loopback clients for both upstream and Android API routes.
+Resource loading, providers, probes and routing reuse Meow implementations.
 
 Meow serves the entire `external-ui` directory at `/ui/` without controller
 authentication. Use a dedicated directory containing only public dashboard
@@ -113,6 +114,10 @@ isolated validation executes the sibling `libmeow.so`.
   UDP, IPv4 and IPv6 are supported. Disabled/unselected DNS follows routing.
   Profiles without enabled DNS receive the same Android defaults as the Go
   binding, including the `28.0.0.0/8` FakeIP range and default exclusion list.
+- The VPN and authenticated `asterisk-bridge` report captured TCP and UDP
+  connections as `Tun`. This lets Meow recover hostnames from the DNS cache
+  in mapping modes. Match bridge traffic with `IN-NAME,asterisk-bridge`.
+  Explicit SOCKS5 clients still report `Socks5`.
 - UID and package snapshots feed UID/PROCESS-NAME rules before dispatch.
   Standalone ROOT uses `/proc/net` and `/data/system/packages.list`; ordinary
   JNI VPN sessions use Android callbacks and never start the ROOT DNS helper.
@@ -202,8 +207,10 @@ return HTTP 409:
 `{"code":"RESTART_REQUIRED","message":"...","fields":["listeners"]}`.
 This happens before any config change, including with `force=true`; the running
 configuration stays intact. Routing/DNS/provider changes keep the upstream hot
-reload path. `tcp-idle-timeout` applies at startup and can be hot reloaded for
-new relays. Restart the CLI for startup-only settings. JNI `load`/`loadFromBytes`
+reload path. Global `lan-allowed-ips` and `lan-disallowed-ips` apply to new
+mixed, HTTP and SOCKS connections after reload. Per-listener client ACLs
+require a restart. `tcp-idle-timeout` applies at startup and can be hot reloaded
+for new relays. Restart the CLI for startup-only settings. JNI `load`/`loadFromBytes`
 already perform the required full rebuild within the library. `PATCH /configs`
 retains the upstream mode/log-level/TUN contract.
 

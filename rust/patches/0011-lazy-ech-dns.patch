@@ -197,7 +197,7 @@ diff --git a/crates/meow-config/src/ech_dns.rs b/crates/meow-config/src/ech_dns.
 diff --git a/crates/meow-config/src/proxy_parser.rs b/crates/meow-config/src/proxy_parser.rs
 --- a/crates/meow-config/src/proxy_parser.rs
 +++ b/crates/meow-config/src/proxy_parser.rs
-@@ -3171,9 +3171,6 @@
+@@ -3260,9 +3260,6 @@
          tls_cfg.fingerprint = client_fingerprint;
          tls_cfg.reality = reality;
 
@@ -207,7 +207,7 @@ diff --git a/crates/meow-config/src/proxy_parser.rs b/crates/meow-config/src/pro
          // REALITY uses a public cover SNI, so ECH does not apply (mihomo
          // takes the REALITY path before checking ECH).
          if tls_cfg.reality.is_some() {
-@@ -4162,10 +4159,19 @@
+@@ -4251,10 +4248,19 @@
          });
      }
      match ech_opts.get("config") {
@@ -267,7 +267,7 @@ diff --git a/crates/meow-transport/src/tls.rs b/crates/meow-transport/src/tls.rs
  }
 
  /// REALITY client authentication parameters for TLS-based outbound proxies.
-@@ -222,7 +228,7 @@
+@@ -224,7 +230,7 @@
      /// ECH config source.
      ///
      /// `Some(EchOpts::Config(bytes))` → inline ECH config list.
@@ -279,7 +279,7 @@ diff --git a/crates/meow-transport/src/tls.rs b/crates/meow-transport/src/tls.rs
 diff --git a/crates/meow-transport/src/tls/boring_backend.rs b/crates/meow-transport/src/tls/boring_backend.rs
 --- a/crates/meow-transport/src/tls/boring_backend.rs
 +++ b/crates/meow-transport/src/tls/boring_backend.rs
-@@ -1053,8 +1053,23 @@
+@@ -1054,8 +1054,23 @@
              )));
          }
 

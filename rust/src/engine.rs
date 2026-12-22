@@ -192,7 +192,8 @@ async fn start_config(
     // Set this before group and provider checks start, including on JNI reload.
     meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
     let _ = meow_api::log_stream::reload_log_level(&config.general.log_level);
-    let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+    let tunnel =
+        Tunnel::new_with_policy(Arc::clone(&config.dns.resolver_slot), config.direct_policy);
     tunnel.set_selection_backing(Arc::clone(&config.selection));
     tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
@@ -270,6 +271,7 @@ async fn start_config(
             &tunnel,
             &sniffer,
             &config.auth,
+            &config.listeners.lan_acl_slot,
             config.listeners.tcp_keepalive,
         )
         .await?;
@@ -308,6 +310,7 @@ async fn start_config(
         ntp_reconcile: None,
         ui_storage: Default::default(),
         cors: config.api.cors,
+        lan_acl_slot: config.listeners.lan_acl_slot,
         listener_gate: None,
     });
     let autoswitch = crate::autoswitch::Service::new(app.tunnel.clone());

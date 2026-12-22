@@ -37,6 +37,7 @@ pub async fn start(
     tunnel: &Tunnel,
     sniffer: &Arc<SnifferRuntime>,
     auth: &Arc<meow_common::AuthConfig>,
+    lan_acl: &meow_common::LanAclSlot,
     keepalive: meow_common::TcpKeepaliveConfig,
 ) -> Result<()> {
     let ip: IpAddr = match listener.listen.as_str() {
@@ -73,6 +74,8 @@ pub async fn start(
             .with_sniffer(sniffer.clone())
             .with_max_connections(listener.max_connections)
             .with_tcp_keepalive(keepalive)
+            .with_client_acl(listener.client_acl.clone())
+            .with_route_override(listener.route_override.clone())
             .with_firewall(false)
             .with_transparent(true)
             .with_udp(
@@ -96,6 +99,9 @@ pub async fn start(
     let server = MixedListener::new(tunnel.clone(), bound, listener.name.clone())
         .with_sniffer(sniffer.clone())
         .with_auth(auth.clone())
+        .with_lan_acl_slot(Arc::clone(lan_acl))
+        .with_client_acl(listener.client_acl.clone())
+        .with_route_override(listener.route_override.clone())
         .with_tcp_keepalive(keepalive)
         .with_max_connections(listener.max_connections);
     tokio::spawn(async move {

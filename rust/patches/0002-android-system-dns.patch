@@ -60,10 +60,10 @@ index 7352ccf..4b87d08 100644
          let mut reverse = shard.lock();
          let now = Instant::now();
 diff --git a/crates/meow-dns/src/client.rs b/crates/meow-dns/src/client.rs
-index 5a912ec..d516f07 100644
+index 7dbe006..5fbbbf5 100644
 --- a/crates/meow-dns/src/client.rs
 +++ b/crates/meow-dns/src/client.rs
-@@ -2273,10 +2273,18 @@ impl DnsClient {
+@@ -2288,10 +2288,18 @@ impl DnsClient {
                      "system nameservers use the system network and cannot be proxied",
                  ));
              }
@@ -98,10 +98,10 @@ index 35c5450..b1330df 100644
  pub use system_hosts::SystemHosts;
  pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
 diff --git a/crates/meow-dns/src/resolver.rs b/crates/meow-dns/src/resolver.rs
-index faff950..f13b692 100644
+index 2870305..b5b3c7a 100644
 --- a/crates/meow-dns/src/resolver.rs
 +++ b/crates/meow-dns/src/resolver.rs
-@@ -560,6 +560,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
+@@ -599,6 +599,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
  /// fall back to well-known public resolvers so bootstrap still succeeds in an
  /// unconfigured environment. This mirrors mihomo's behaviour.
  async fn system_nameservers() -> Vec<SocketAddr> {
@@ -112,7 +112,7 @@ index faff950..f13b692 100644
      if out.is_empty() {
          // Fallback: well-known public resolvers.
 diff --git a/crates/meow-dns/src/system.rs b/crates/meow-dns/src/system.rs
-index 34fcc3b..dab01ef 100644
+index 60a9758..800d8b9 100644
 --- a/crates/meow-dns/src/system.rs
 +++ b/crates/meow-dns/src/system.rs
 @@ -1,7 +1,10 @@
@@ -160,4 +160,4 @@ index 34fcc3b..dab01ef 100644
 +    HOST_GENERATION.load(Ordering::Acquire)
  }
 
- /// Publish the DNS IP addresses currently injected by meow's TUN DNS guard
+ pub(crate) fn has_explicit_system_nameservers() -> bool {
