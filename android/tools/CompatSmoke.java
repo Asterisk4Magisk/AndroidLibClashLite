@@ -132,6 +132,8 @@ public final class CompatSmoke {
     Libclash.notifyInstalledAppsChanged("10123:test.package");
     Libclash.startTunContext(
         new TunInterface() {
+          public void onTunFailure() {}
+
           public void markSocket(int fd) {
             protects.incrementAndGet();
           }
@@ -203,14 +205,17 @@ public final class CompatSmoke {
         "failed load keeps subtitle");
     ParcelFileDescriptor[] pair = ParcelFileDescriptor.createSocketPair();
     try {
-      Libclash.startTunWithCongestionController(
+      Libclash.startTun(
           pair[0].getFd(),
           "mips",
           "",
           "",
           "",
           "bbr3",
+          1500,
           new TunInterface() {
+            public void onTunFailure() {}
+
             public void markSocket(int fd) {
               protects.incrementAndGet();
             }

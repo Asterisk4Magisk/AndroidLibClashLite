@@ -18,6 +18,8 @@ import (
 // Callbacks must finish promptly and must not call StopTun/StopTunContext.
 type TunInterface interface {
 	MarkSocket(fd int32)
+	// OnTunFailure reports unexpected termination of the Meow TUN worker.
+	OnTunFailure()
 	QuerySocketUid(protocol int32, source, target string) int32
 }
 
@@ -25,23 +27,34 @@ var tunLock sync.Mutex
 var activeTun *remoteTun
 
 type remoteTun struct {
-	closer   io.Closer
-	callback TunInterface
-	closed   bool
-	limit    *semaphore.Weighted
+	closer       io.Closer
+	callback     TunInterface
+	closed       bool
+	protectLimit *semaphore.Weighted
+	ownerLimit   *semaphore.Weighted
+}
+
+const callbackSlots = 4
+
+func newRemoteTun(callback TunInterface) *remoteTun {
+	return &remoteTun{
+		callback:     callback,
+		protectLimit: semaphore.NewWeighted(callbackSlots),
+		ownerLimit:   semaphore.NewWeighted(callbackSlots),
+	}
 }
 
 func (t *remoteTun) markSocket(fd int) {
-	_ = t.limit.Acquire(context.Background(), 1)
-	defer t.limit.Release(1)
+	_ = t.protectLimit.Acquire(context.Background(), 1)
+	defer t.protectLimit.Release(1)
 	if !t.closed {
 		t.callback.MarkSocket(int32(fd))
 	}
 }
 
 func (t *remoteTun) querySocketUid(protocol int, source, target string) int {
-	_ = t.limit.Acquire(context.Background(), 1)
-	defer t.limit.Release(1)
+	_ = t.ownerLimit.Acquire(context.Background(), 1)
+	defer t.ownerLimit.Release(1)
 	if t.closed {
 		return -1
 	}
@@ -49,10 +62,13 @@ func (t *remoteTun) querySocketUid(protocol int, source, target string) int {
 }
 
 func (t *remoteTun) close() {
-	_ = t.limit.Acquire(context.Background(), 4)
+	// Quiesce both callback classes before dropping the Java reference.
+	_ = t.ownerLimit.Acquire(context.Background(), callbackSlots)
+	_ = t.protectLimit.Acquire(context.Background(), callbackSlots)
 	t.closed = true
 	t.callback = nil
-	t.limit.Release(4)
+	t.protectLimit.Release(callbackSlots)
+	t.ownerLimit.Release(callbackSlots)
 	// Closing the stack must not hold the callback semaphore: shutdown can wait
 	// for workers that still need to observe closed.
 	if t.closer != nil {
@@ -61,16 +77,14 @@ func (t *remoteTun) close() {
 	app.ApplyTunContext(nil, nil)
 }
 
-// StartTun borrows the Android VPN descriptor and retains its own duplicate.
+// StartTun borrows the VPN descriptor and uses the interface MTU.
 // The caller must close its descriptor after this call, on success or failure.
-func StartTun(fd int32, stack, gateway, portal, dns string, callback TunInterface) error {
-	return StartTunWithCongestionController(fd, stack, gateway, portal, dns, "", callback)
-}
-
-// StartTunWithCongestionController has the same descriptor ownership and callback
-// contract as StartTun. congestionController accepts cubic, reno, bbr, bbr3, or
-// an empty string for the core default. It only takes effect with the mips stack.
-func StartTunWithCongestionController(fd int32, stack, gateway, portal, dns, congestionController string, callback TunInterface) error {
+// congestionController accepts cubic, reno, bbr, bbr3, or an empty string for
+// the core default. It only takes effect with the mips stack.
+func StartTun(fd int32, stack, gateway, portal, dns, congestionController string, mtu int32, callback TunInterface) error {
+	if mtu < 1280 || mtu > 65535 {
+		return errors.New("TUN MTU must be between 1280 and 65535")
+	}
 	if fd <= 0 || callback == nil {
 		return errors.New("valid TUN fd and callback are required")
 	}
@@ -80,9 +94,9 @@ func StartTunWithCongestionController(fd int32, stack, gateway, portal, dns, con
 		activeTun.close()
 		activeTun = nil
 	}
-	remote := &remoteTun{callback: callback, limit: semaphore.NewWeighted(4)}
+	remote := newRemoteTun(callback)
 	app.ApplyTunContext(remote.markSocket, remote.querySocketUid)
-	closer, err := tun.Start(int(fd), stack, gateway, portal, dns, congestionController)
+	closer, err := tun.Start(int(fd), stack, gateway, portal, dns, congestionController, uint32(mtu))
 	if err != nil {
 		remote.close()
 		return err
@@ -102,7 +116,7 @@ func StartTunContext(callback TunInterface) error {
 	if activeTun != nil {
 		activeTun.close()
 	}
-	activeTun = &remoteTun{callback: callback, limit: semaphore.NewWeighted(4)}
+	activeTun = newRemoteTun(callback)
 	app.ApplyTunContext(activeTun.markSocket, activeTun.querySocketUid)
 	return nil
 }

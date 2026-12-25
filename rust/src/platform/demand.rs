@@ -2,12 +2,19 @@
 // SPDX-License-Identifier: LGPL-3.0
 
 use meow_common::{ProcessLookupMode, Rule, RuleType, TunnelMode};
+use meow_config::rule_provider::rules_generation;
 use meow_tunnel::Tunnel;
 use parking_lot::RwLock;
 use std::sync::{Arc, Weak};
 
 type Rules = Vec<Box<dyn Rule>>;
-static RULES: RwLock<Option<(Weak<Rules>, bool)>> = RwLock::new(None);
+struct Demand {
+    rules: Weak<Rules>,
+    generation: meow_common::atomic::Uint,
+    needed: bool,
+}
+
+static RULES: RwLock<Option<Demand>> = RwLock::new(None);
 
 pub(super) fn needed(tunnel: &Tunnel) -> bool {
     match tunnel.process_lookup_mode() {
@@ -20,27 +27,21 @@ pub(super) fn needed(tunnel: &Tunnel) -> bool {
         return false;
     }
     let rules = Arc::clone(&inner.route.read().rules);
-    if let Some((previous, needed)) = &*RULES.read() {
-        if previous
-            .upgrade()
-            .is_some_and(|previous| Arc::ptr_eq(&previous, &rules))
-        {
-            return *needed;
+    // Route replacement changes the Arc. An in-place provider refresh can also
+    // change demand inside a logical rule without replacing that Arc.
+    let generation = rules_generation();
+    if let Some(plan) = &*RULES.read() {
+        if plan.generation == generation && plan.rules.as_ptr() == Arc::as_ptr(&rules) {
+            return plan.needed;
         }
     }
-    // Providers and compound rules may change their process requirements
-    // without replacing the route. Conservatively enrich those flows.
     let needed = rules.iter().any(|rule| {
-        matches!(
-            rule.rule_type(),
-            RuleType::Uid
-                | RuleType::RuleSet
-                | RuleType::And
-                | RuleType::Or
-                | RuleType::Not
-                | RuleType::SubRule
-        ) || rule.should_find_process()
+        !rule.never_matches() && (rule.rule_type() == RuleType::Uid || rule.should_find_process())
     });
-    *RULES.write() = Some((Arc::downgrade(&rules), needed));
+    *RULES.write() = Some(Demand {
+        rules: Arc::downgrade(&rules),
+        generation,
+        needed,
+    });
     needed
 }

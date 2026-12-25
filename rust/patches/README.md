@@ -48,6 +48,10 @@ Keep this ordering when adding or renumbering patches.
 - `0011-lazy-ech-dns.patch` defers DNS-backed ECH to the first TLS connection
   and shares a validated result across dials of the same node. Failed lookups
   remain retryable and never permit a cleartext ClientHello.
+- `0012-lwip-tun-mtu.patch` exposes the existing lwIP constructor so the VPN
+  can set its MTU while retaining the Android queue capacities.
+- `0013-rule-provider-generation.patch` invalidates cached process lookup
+  demand when a provider installs a new rule set, including nested rules.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android

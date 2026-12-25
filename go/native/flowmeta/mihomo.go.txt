@@ -92,16 +92,25 @@ type flowPacket struct {
 	packet
 	header flowmeta.Header
 	token  string
-	source flowUDPAddr
+	source *flowUDPAddr
 }
 
+// Keep addresses by value on the UDP hot path. Only legacy owner lookups
+// need a concrete UDPAddr. Metadata can outlive the packet buffer.
+type tupleAddr struct{ netip.AddrPort }
+
+func (a tupleAddr) Network() string { return "udp" }
+
 type flowUDPAddr struct {
-	flowmeta.OwnerAddr
+	tupleAddr
+	uid uint32
 	key string
 }
 
-func (a flowUDPAddr) BridgeUDPKey() string { return a.key }
-func (p *flowPacket) LocalAddr() net.Addr  { return p.source }
+func (a *flowUDPAddr) RawAddr() net.Addr    { return net.UDPAddrFromAddrPort(a.AddrPort) }
+func (a *flowUDPAddr) FlowUID() uint32      { return a.uid }
+func (a *flowUDPAddr) BridgeUDPKey() string { return a.key }
+func (p *flowPacket) LocalAddr() net.Addr   { return p.source }
 
 // A native SOCKS5 association follows its client across destinations. The private
 // listener also receives multiple original clients and UIDs through one relay.
@@ -164,13 +173,13 @@ func handleFlowUDP(pc net.PacketConn, tunnel C.Tunnel, b []byte, put func(), rem
 		}
 		return
 	}
-	source := flowUDPAddr{flowmeta.OwnerAddr{Addr: h.Addr(true), UID: h.UID}, flowUDPKey(listenerID, remote.(*net.UDPAddr).AddrPort(), h)}
+	source := &flowUDPAddr{tupleAddr{h.Source}, h.UID, flowUDPKey(listenerID, remote.(*net.UDPAddr).AddrPort(), h)}
 	p := &flowPacket{packet: packet{pc: pc, rAddr: remote, payload: b[n:], put: put}, header: h, token: token, source: source}
 	metadata := &C.Metadata{
 		NetWork: C.UDP, Type: C.SOCKS5, Uid: h.UID,
 		SrcIP: h.Source.Addr(), SrcPort: h.Source.Port(),
 		DstIP: h.Destination.Addr(), DstPort: h.Destination.Port(),
-		RawSrcAddr: p.LocalAddr(), RawDstAddr: net.UDPAddrFromAddrPort(h.Destination),
+		RawSrcAddr: p.LocalAddr(), RawDstAddr: tupleAddr{h.Destination},
 	}
 	inbound.ApplyAdditions(metadata, inbound.WithInAddr(p.InAddr()))
 	inbound.ApplyAdditions(metadata, additions...)

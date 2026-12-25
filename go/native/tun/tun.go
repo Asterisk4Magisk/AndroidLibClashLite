@@ -18,9 +18,9 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
-func Start(fd int, stack, gateway, portal, dns, congestionController string) (io.Closer, error) {
+func Start(fd int, stack, gateway, portal, dns, congestionController string, mtu uint32) (io.Closer, error) {
 	log.Debugln("TUN: fd = %d, stack = %s, gateway = %s, portal = %s, dns = %s, congestion-controller = %s", fd, stack, gateway, portal, dns, congestionController)
-	options, err := tunOptions(fd, stack, gateway, dns, congestionController)
+	options, err := tunOptions(fd, stack, gateway, dns, congestionController, mtu)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +37,7 @@ func Start(fd int, stack, gateway, portal, dns, congestionController string) (io
 	return listener, nil
 }
 
-func tunOptions(fd int, stack, gateway, dns, congestionController string) (LC.Tun, error) {
+func tunOptions(fd int, stack, gateway, dns, congestionController string, mtu uint32) (LC.Tun, error) {
 	switch congestionController {
 	case "", "cubic", "reno", "bbr", "bbr3":
 	default:
@@ -87,7 +87,7 @@ func tunOptions(fd int, stack, gateway, dns, congestionController string) (LC.Tu
 		AutoDetectInterface:  false, // implements by VpnService::protect
 		Inet4Address:         prefix4,
 		Inet6Address:         prefix6,
-		MTU:                  9000, // private const val TUN_MTU = 9000 in TunService.kt
+		MTU:                  mtu,
 		FileDescriptor:       fd,
 	}, nil
 }

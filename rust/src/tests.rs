@@ -227,14 +227,14 @@ fn tun_borrows_descriptor_and_can_restart() {
         );
         let source = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let _peer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        crate::tun2socks::start(source.as_raw_fd(), "").unwrap();
+        crate::tun2socks::start(source.as_raw_fd(), "", 1500, None).unwrap();
         drop(source); // native keeps its duplicate
         engine::reload(home, home, config(0).as_bytes(), || Ok(())).unwrap();
         assert!(crate::tun2socks::retain_for_reload().unwrap().is_some());
         crate::tun2socks::stop();
         crate::tun2socks::stop();
     }
-    assert!(crate::tun2socks::start(-1, "").is_err());
+    assert!(crate::tun2socks::start(-1, "", 1500, None).is_err());
 }
 
 #[test]

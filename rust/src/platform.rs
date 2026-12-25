@@ -281,36 +281,21 @@ fn is_local_source(source: std::net::IpAddr) -> bool {
     if source.is_loopback() {
         return true;
     }
-    let mut head = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return false;
-    }
-    let mut current = head;
-    let mut found = false;
-    while !current.is_null() {
-        let interface = unsafe { &*current };
-        if !interface.ifa_addr.is_null() {
-            let address = unsafe { &*interface.ifa_addr };
-            let ip = match address.sa_family as i32 {
-                libc::AF_INET => {
-                    let address = unsafe { &*(interface.ifa_addr as *const libc::sockaddr_in) };
-                    Some(std::net::IpAddr::from(
-                        address.sin_addr.s_addr.to_ne_bytes(),
-                    ))
-                }
-                libc::AF_INET6 => {
-                    let address = unsafe { &*(interface.ifa_addr as *const libc::sockaddr_in6) };
-                    Some(std::net::IpAddr::from(address.sin6_addr.s6_addr))
-                }
-                _ => None,
-            };
-            if ip.is_some_and(|ip| ip.to_canonical() == source) {
-                found = true;
-                break;
-            }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Only reuse an address snapshot while a route socket can invalidate
+        // it. In particular, never let an old hotspot address authorize a UID.
+        static ADDRESSES: parking_lot::Mutex<Vec<std::net::IpAddr>> =
+            parking_lot::Mutex::new(Vec::new());
+        unsafe extern "C" {
+            fn asterisk_addresses_changed() -> i32;
         }
-        current = interface.ifa_next;
+        let mut addresses = ADDRESSES.lock();
+        if unsafe { asterisk_addresses_changed() } != 0 || addresses.is_empty() {
+            *addresses = meow_common::local_interface_addrs().unwrap_or_default();
+        }
+        addresses.binary_search(&source).is_ok()
     }
-    unsafe { libc::freeifaddrs(head) };
-    found
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    meow_common::local_interface_addrs().is_some_and(|addresses| addresses.contains(&source))
 }

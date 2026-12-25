@@ -104,11 +104,16 @@ isolated validation executes the sibling `libmeow.so`.
   closed by a full load. Mode/log-level override writes also PATCH the live API.
 - Call `startTunContext` before establishing a VPN or loading a profile that
   can open sockets under that VPN. Protection is installed first, and existing
-  transport/DNS pools are discarded. `startTunWithCongestionController` keeps
-  META's signature: empty/`system`/`lwip` selects lwIP, empty/default `cubic`
-  keeps its built-in TCP behavior. This does not provide Linux's system stack
-  or selectable congestion algorithms. Other stack/controller choices are
-  accepted with a warning and keep the same lwIP implementation and behavior.
+  transport/DNS pools are discarded.
+- `startTun(fd, stack, gateway, portal, dns, congestionController,
+  mtu, callback)` requires the VPN interface MTU from 1280 through 65535.
+  The binding preserves this MTU across configuration reloads.
+  After startup, a fatal TUN error closes the descriptor and calls
+  `callback.onTunFailure()` on a native worker. Schedule cleanup on another
+  thread. A normal stop or a successful reload does not send this callback.
+  An empty stack, `system` or `lwip` selects lwIP. An empty controller or
+  `cubic` keeps its built-in TCP behavior. Other stack and controller values
+  produce a warning and use the same lwIP implementation.
 - The DNS argument is an IP CSV. Empty disables hijacking; `0.0.0.0` selects all
   port-53 targets; explicit addresses select only those targets. Both TCP and
   UDP, IPv4 and IPv6 are supported. Disabled/unselected DNS follows routing.

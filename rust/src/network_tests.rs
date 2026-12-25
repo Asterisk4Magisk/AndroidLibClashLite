@@ -232,7 +232,7 @@ fn tun_dns_tcp_udp_v4_v6_and_disabled_hijack() {
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        crate::tun2socks::start(tun.as_raw_fd(), hijack).unwrap();
+        crate::tun2socks::start(tun.as_raw_fd(), hijack, 1500, None).unwrap();
         for v6 in [false, true] {
             let query = dns_query();
             let mut udp = vec![0x9c, 0x40, 0, 53];

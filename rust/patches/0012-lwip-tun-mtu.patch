@@ -1,0 +1,9 @@
+diff --git a/crates/meow-lwip/rust/stack.rs b/crates/meow-lwip/rust/stack.rs
+--- a/crates/meow-lwip/rust/stack.rs
++++ b/crates/meow-lwip/rust/stack.rs
+@@ -51,4 +51,4 @@
+-    fn with_buffer_size_and_mtu(
++    pub fn with_buffer_size_and_mtu(
+         stack_buffer_size: usize,
+         udp_buffer_size: usize,
+         mtu: u16,

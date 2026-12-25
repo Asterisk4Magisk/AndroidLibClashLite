@@ -258,24 +258,22 @@ public final class Libclash {
   }
 
   public static void startTun(
-      int fd, String stack, String gateway, String portal, String dns, TunInterface callback)
-      throws Exception {
-    startTunWithCongestionController(fd, stack, gateway, portal, dns, "", callback);
-  }
-
-  public static void startTunWithCongestionController(
       int fd,
       String stack,
       String gateway,
       String portal,
       String dns,
       String controller,
+      int mtu,
       TunInterface callback)
       throws Exception {
+    if (mtu < 1280 || mtu > 65535) {
+      throw new IllegalArgumentException("TUN MTU must be between 1280 and 65535");
+    }
     nativeCall("tunOptions", object("stack", stack, "controller", controller));
     synchronized (LIFECYCLE) {
       startTunContext(callback);
-      NativeBridge.startTunWithDns(fd, dns);
+      NativeBridge.startTunWithDns(fd, dns, mtu, callback);
     }
   }
 

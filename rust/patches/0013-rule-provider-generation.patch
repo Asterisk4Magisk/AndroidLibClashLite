@@ -1,0 +1,37 @@
+diff --git a/crates/meow-config/src/rule_provider.rs b/crates/meow-config/src/rule_provider.rs
+--- a/crates/meow-config/src/rule_provider.rs
++++ b/crates/meow-config/src/rule_provider.rs
+@@ -396,3 +396,11 @@
++// Rules can be shared by many route snapshots, including nested SUB-RULEs.
++// Invalidate the Android owner lookup cache only after installing a payload.
++static RULES_GENERATION: AtomicU = AtomicU::new(0);
++
++pub fn rules_generation() -> meow_common::atomic::Uint {
++    RULES_GENERATION.load(Ordering::Acquire)
++}
++
+ /// Live read-through: the provider *is* the `Arc<dyn RuleSet>` a `RULE-SET`
+ /// rule and the DNS `nameserver-policy` matcher hold (see
+ /// [`live_ruleset_map`]), so a `refresh()` — periodic or via
+@@ -623,5 +631,5 @@
+             );
+         }
+-        *self.rules.write() = new_rules;
++        self.replace_rules(new_rules);
+         *self.payload_format.lock() = parsed_as;
+         *installed = gen;
+@@ -734,7 +742,13 @@
++    fn replace_rules(&self, rules: Arc<dyn RuleSet>) {
++        let mut current = self.rules.write();
++        *current = rules;
++        RULES_GENERATION.fetch_add(1, Ordering::Release);
++    }
++
+     /// Atomically install a freshly-parsed rule set (initial fill after an
+     /// acquisition-then-parse load, or a refresh), with the format its
+     /// payload parsed as.
+     fn swap_rules(&self, (rules, format): (Box<dyn RuleSet>, RuleSetFormat)) {
+-        *self.rules.write() = Arc::from(rules);
++        self.replace_rules(Arc::from(rules));
+         *self.payload_format.lock() = format;
+         self.filled.store(true, Ordering::Relaxed);

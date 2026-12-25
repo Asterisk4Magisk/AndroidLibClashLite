@@ -74,16 +74,16 @@ and coroutine adapters. The old CMFA `Clash`/`Bridge` classes are not included.
   a new profile). Providers never report it, and older bindings omit the field.
 - Group delay calls return partial successes, matching the Clash HTTP API;
   an error is returned when no member succeeds.
-- `startTun` borrows the caller's descriptor and retains a duplicate. Pass
-  `ParcelFileDescriptor.fd`, then close the original after the call on both
-  success and failure. `stopTun` closes the core's duplicate. Socket protection
-  and UID callbacks must return promptly and must not call TUN stop methods.
-- `startTunWithCongestionController(fd, stack, gateway, portal, dns,
-  congestionController, callback)` follows the same ownership and callback
-  contract as `startTun`. The extra string accepts `cubic`, `reno`, `bbr`,
-  `bbr3`, or an empty string for the core default. It only takes effect with
-  `stack = "mips"`; other stacks ignore it. Invalid values throw an exception.
-  The existing `startTun` entry point remains available and uses the core default.
+- `startTun(fd, stack, gateway, portal, dns, congestionController,
+  mtu, callback)` requires the VPN interface MTU from 1280 through 65535.
+  Pass `ParcelFileDescriptor.fd` and close the original after the call on both
+  success and failure. The core retains a duplicate until `stopTun`.
+  Socket protection and UID callbacks must return promptly and must not call
+  TUN stop methods. The shared `onTunFailure()` callback reports Meow TUN
+  worker failures only.
+- `congestionController` accepts `cubic`, `reno`, `bbr`, `bbr3`, or an empty
+  string for the core default. It only takes effect with `stack = "mips"`.
+  Other stacks ignore it. Invalid values throw an exception.
 - `ContentResolver.openContent` transfers an opened descriptor to the core;
   use `detachFd()` here. The core closes it after reading.
 - `subscribeLogcat` returns an idempotent, closable subscription. Close it when

@@ -213,6 +213,8 @@ pub extern "system" fn Java_libclash_NativeBridge_startTunWithDns(
     _: JClass,
     fd: jint,
     dns: JString,
+    mtu: jint,
+    callback: JObject,
 ) {
     boundary(&mut env, |env| -> Result<()> {
         anyhow::ensure!(
@@ -220,10 +222,34 @@ pub extern "system" fn Java_libclash_NativeBridge_startTunWithDns(
             "running core and VPN callbacks required"
         );
         let dns = string(env, &dns)?;
+        let mtu = u16::try_from(mtu)?;
         #[cfg(unix)]
-        return crate::tun2socks::start(fd, &dns).map_err(anyhow::Error::msg);
+        {
+            // Bind errors to this exact VPN callback even if another context
+            // is installed while the original tunnel is shutting down.
+            let callback = parking_lot::Mutex::new(Some(env.new_global_ref(callback)?));
+            let vm = env.get_java_vm()?;
+            let on_failure = std::sync::Arc::new(move || {
+                let Ok(mut env) = vm.attach_current_thread() else {
+                    tracing::error!("Unable to attach TUN failure callback");
+                    return;
+                };
+                // Consume the reference while still attached to the VM.
+                let Some(callback) = callback.lock().take() else {
+                    return;
+                };
+                if env
+                    .call_method(&callback, "onTunFailure", "()V", &[])
+                    .is_err()
+                {
+                    let _ = env.exception_clear();
+                    tracing::error!("TUN failure callback failed");
+                }
+            });
+            crate::tun2socks::start(fd, &dns, mtu, Some(on_failure)).map_err(anyhow::Error::msg)
+        }
         #[cfg(not(unix))]
-        anyhow::bail!("TUN fd embedding is Android/Unix only: {fd}, {dns}")
+        anyhow::bail!("TUN fd embedding is Android/Unix only: {fd}, {dns}, {mtu}")
     });
 }
 

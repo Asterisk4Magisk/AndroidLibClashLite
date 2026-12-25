@@ -420,9 +420,8 @@ pub fn reload(
         protect()?;
         start_inner(home, base, bytes, path, reload_state.clone())?;
         #[cfg(unix)]
-        if let Some((fd, dns)) = &tun {
-            use std::os::fd::AsRawFd;
-            crate::tun2socks::start(fd.as_raw_fd(), dns).map_err(anyhow::Error::msg)?;
+        if let Some(tun) = &tun {
+            tun.restart().map_err(anyhow::Error::msg)?;
         }
         Ok(())
     };
@@ -432,6 +431,10 @@ pub fn reload(
         if let Some((home, base, bytes, path)) = prior {
             if let Err(rollback) = launch(&home, &base, bytes.as_bytes(), path) {
                 stop();
+                #[cfg(unix)]
+                if let Some(tun) = tun {
+                    tun.failed();
+                }
                 bail!("{error:#}; restoring previous configuration failed: {rollback:#}");
             }
         }

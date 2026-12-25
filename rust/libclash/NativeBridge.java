@@ -45,7 +45,7 @@ final class NativeBridge {
   static native boolean isRunning();
 
   /** DNS IP CSV; empty disables hijacking, 0.0.0.0 hijacks every destination. */
-  static native void startTunWithDns(int fd, String dns);
+  static native void startTunWithDns(int fd, String dns, int mtu, TunInterface callback);
 
   /** Install VPN protection and discard transports created in standby. */
   static native void setPlatform(Platform platform);

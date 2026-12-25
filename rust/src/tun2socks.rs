@@ -20,11 +20,10 @@ use meow_common::{ConnType, Metadata, Network, ProxyConn};
 use meow_dns::{events::QueryUid, DnsServer};
 use meow_tunnel::udp::UdpSession;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::raw::c_void;
 use std::os::unix::io::RawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,18 +33,32 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::warn;
 
 type UdpMsg = (Bytes, SocketAddr, SocketAddr);
-type AnyIpPktFrame = Vec<u8>;
-type FlowTasks = Arc<Mutex<Vec<JoinHandle<()>>>>;
+type QueuedDatagram = (Vec<u8>, tokio::sync::OwnedSemaphorePermit);
+type Senders = Arc<Mutex<UdpWriters>>;
+
+#[derive(Default)]
+struct UdpWriters {
+    busy: HashMap<NatKey, mpsc::Sender<QueuedDatagram>>,
+    // Only empty writers between dispatches can be evicted. Dropping the
+    // sender wakes the old worker without tearing down its NAT reader.
+    idle: BTreeMap<NatKey, mpsc::Sender<QueuedDatagram>>,
+}
 type NatKey = (SocketAddr, SocketAddr);
 /// The NAT session each running reply reader serves, by NAT key. Holding the
 /// session (not just the key) lets a replacement session get its own reader
 /// while the evicted one's reader is still winding down.
-type ReplyReaders = Arc<Mutex<HashMap<NatKey, Arc<UdpSession>>>>;
+#[derive(Default)]
+struct Readers {
+    sessions: HashMap<NatKey, Arc<UdpSession>>,
+    tasks: JoinSet<()>,
+    reply_drops: u64,
+}
+type ReplyReaders = Arc<Mutex<Readers>>;
 
 static TUN2SOCKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TUN2SOCKS_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -55,25 +68,56 @@ static TUN2SOCKS_STOP_NOTIFY: Notify = Notify::const_new();
 // Handle of the running session's top-level task, so `stop()` can wait for
 // it to finish touching the TUN fd before the owned duplicate is closed.
 static TUN2SOCKS_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-static TUN_FD: Mutex<Option<OwnedFd>> = Mutex::new(None);
-static TUN_DNS: Mutex<String> = Mutex::new(String::new());
+type FailureCallback = Arc<dyn Fn() + Send + Sync>;
+static TUN: Mutex<Option<Tun>> = Mutex::new(None);
 
-pub fn retain_for_reload() -> io::Result<Option<(OwnedFd, String)>> {
-    let guard = TUN_FD.lock();
-    let Some(fd) = guard.as_ref() else {
+pub struct Tun {
+    fd: OwnedFd,
+    dns: String,
+    mtu: u16,
+    on_failure: Option<FailureCallback>,
+}
+
+impl Tun {
+    pub fn restart(&self) -> Result<(), String> {
+        start(
+            self.fd.as_raw_fd(),
+            &self.dns,
+            self.mtu,
+            self.on_failure.clone(),
+        )
+    }
+
+    pub fn failed(self) {
+        let callback = self.on_failure;
+        drop(self.fd);
+        if let Some(notify) = callback {
+            notify();
+        }
+    }
+}
+
+pub fn retain_for_reload() -> io::Result<Option<Tun>> {
+    let mut guard = TUN.lock();
+    let Some(tun) = guard.as_mut() else {
         return Ok(None);
     };
-    let duplicate = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if duplicate < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(Some((
-        unsafe { OwnedFd::from_raw_fd(duplicate) },
-        TUN_DNS.lock().clone(),
-    )))
+    let fd = tun.fd.try_clone()?;
+    // The replacement (or rollback) owns failure reporting from here on.
+    Ok(Some(Tun {
+        fd,
+        dns: tun.dns.clone(),
+        mtu: tun.mtu,
+        on_failure: tun.on_failure.take(),
+    }))
 }
 
 const DNS_BURST_CAP: usize = 256;
+// Match the lwIP UDP queue for short bursts. The shared budget also charges
+// small datagrams for bookkeeping, so many slow dials cannot fill every queue.
+const UDP_QUEUE_CAP: usize = 256;
+const UDP_WORKER_CAP: usize = 1024;
+const UDP_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const DNS_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 static DNS_CAP_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -97,7 +141,15 @@ fn warn_capped(slot: &AtomicU64, msg: &str) {
     }
 }
 
-pub fn start(fd: i32, dns: &str) -> Result<(), String> {
+pub fn start(
+    fd: i32,
+    dns: &str,
+    mtu: u16,
+    on_failure: Option<FailureCallback>,
+) -> Result<(), String> {
+    if mtu < 1280 {
+        return Err("TUN MTU must be at least 1280".into());
+    }
     if TUN2SOCKS_ACTIVE.load(Ordering::SeqCst) {
         return Err("TUN is already running".into());
     }
@@ -123,14 +175,19 @@ pub fn start(fd: i32, dns: &str) -> Result<(), String> {
     {
         return Err(io::Error::last_os_error().to_string());
     }
-    *TUN_FD.lock() = Some(owned);
-    *TUN_DNS.lock() = dns.to_owned();
+    *TUN.lock() = Some(Tun {
+        fd: owned,
+        dns: dns.to_owned(),
+        mtu,
+        on_failure,
+    });
     TUN2SOCKS_STOP_REQUESTED.store(false, Ordering::SeqCst);
     TUN2SOCKS_ACTIVE.store(true, Ordering::SeqCst);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let handle = crate::get_runtime().spawn(async move {
         let mut ready = Some(ready_tx);
-        let result = run_tun2socks(duplicate, dns_targets, &mut ready).await;
+        let result = run_tun2socks(duplicate, dns_targets, mtu, &mut ready).await;
+        let started = ready.is_none();
         if let Some(tx) = ready {
             let _ = tx.send(Err(result
                 .as_ref()
@@ -138,10 +195,16 @@ pub fn start(fd: i32, dns: &str) -> Result<(), String> {
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "TUN exited before readiness".into())));
         }
+        TUN2SOCKS_ACTIVE.store(false, Ordering::SeqCst);
         if let Err(error) = result {
             tracing::error!("TUN stopped: {error}");
+            if started && !TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) {
+                let failed = TUN.lock().take();
+                if let Some(tun) = failed {
+                    tun.failed();
+                }
+            }
         }
-        TUN2SOCKS_ACTIVE.store(false, Ordering::SeqCst);
     });
     *TUN2SOCKS_TASK.lock() = Some(handle);
     match ready_rx.recv().map_err(|e| e.to_string()).and_then(|r| r) {
@@ -163,7 +226,7 @@ pub fn stop() {
             let _ = handle.await;
         });
     }
-    TUN_FD.lock().take();
+    TUN.lock().take();
     TUN2SOCKS_ACTIVE.store(false, Ordering::SeqCst);
 }
 
@@ -174,15 +237,17 @@ pub fn stop() {
 async fn run_tun2socks(
     fd: RawFd,
     dns_targets: Vec<std::net::IpAddr>,
+    mtu: u16,
     ready: &mut Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
 ) -> io::Result<()> {
-    // start owns this duplicate; stop joins this task and its reader before
-    // closing it. No other code closes or replaces this descriptor.
-    let tun = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
+    // The duplicate stays owned until all TUN I/O and readers have stopped.
+    let tun =
+        unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE)? };
     logging::bridge_log("tun2socks: building lwip netstack");
 
     let (mut stack, mut tcp_listener, udp_socket) =
-        lwip::NetStack::with_buffer_size(1024, 256).map_err(|e| io::Error::other(e.to_string()))?;
+        lwip::NetStack::with_buffer_size_and_mtu(1024, UDP_QUEUE_CAP, mtu)
+            .map_err(|e| io::Error::other(e.to_string()))?;
     let mut core_done = stack.core_done();
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok(()));
@@ -190,214 +255,208 @@ async fn run_tun2socks(
 
     let (udp_write, mut udp_read) = udp_socket.split();
 
-    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpMsg>(256);
-    let reply_readers: ReplyReaders = Arc::new(Mutex::new(HashMap::new()));
-
-    let (stack_ingress_tx, mut stack_ingress_rx) = mpsc::channel::<AnyIpPktFrame>(256);
-    let (egress_tx, mut egress_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let dns_sem = Arc::new(Semaphore::new(DNS_BURST_CAP));
-    let flow_tasks: FlowTasks = Arc::new(Mutex::new(Vec::new()));
-
-    let egress_tx_lwip = egress_tx.clone();
-    let udp_reply_tx_lwip = udp_reply_tx.clone();
-    let reply_readers_lwip = reply_readers.clone();
-    let flow_tasks_lwip = flow_tasks.clone();
-    // lwip's Rust listener/socket wrappers are backed by C callbacks that
-    // mutate Rust queues and wakers through raw pointers. Keep all wrapper
-    // polling and UDP writes on one task; detached tasks only own accepted
-    // streams or proxy-side work.
-
-    let lwip_handle = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                pkt = stack_ingress_rx.recv() => {
-                    match pkt {
-                        Some(frame) => {
-                            if let Err(e) = stack.send(frame).await {
-                                logging::bridge_log(&format!("stack send error: {}", e));
-                                break;
+    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<UdpMsg>(UDP_QUEUE_CAP);
+    let readers = ReplyReaders::default();
+    let mut tasks = JoinSet::new();
+    let mut drops = [0u64; 3];
+    let stopped = TUN2SOCKS_STOP_NOTIFY.notified();
+    tokio::pin!(stopped);
+    let result = {
+        let tasks = &mut tasks;
+        let readers = readers.clone();
+        let drops = &mut drops;
+        // Poll lwIP on a single task. Keep at most one additional frame
+        // outside the core's bounded egress queue while the TUN is busy.
+        let pump = async move {
+            let mut incoming = vec![0u8; 65535];
+            let mut pending: Option<Vec<u8>> = None;
+            let dns_slots = Arc::new(Semaphore::new(DNS_BURST_CAP));
+            let senders = Senders::default();
+            let budget = Arc::new(Semaphore::new(UDP_QUEUE_BYTES));
+            loop {
+                tokio::select! {
+                    _ = tasks.join_next(), if !tasks.is_empty() => {}
+                    n = tun.async_io(Interest::READABLE, |_| {
+                        let n = unsafe { libc::read(fd, incoming.as_mut_ptr().cast(), incoming.len()) };
+                        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+                    }) => {
+                        match n {
+                            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                            Ok(n) => stack.send(incoming[..n].to_vec()).await?,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    frame = stack.next(), if pending.is_none() => {
+                        pending = Some(frame.ok_or(io::ErrorKind::BrokenPipe)??);
+                    }
+                    result = tun.async_io(Interest::WRITABLE, |_| {
+                        let pkt = pending.as_ref().expect("guarded by pending");
+                        let n = unsafe { libc::write(fd, pkt.as_ptr().cast(), pkt.len()) };
+                        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+                    }), if pending.is_some() => {
+                        match result {
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) if matches!(err.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS | libc::ENOMEM)) => drops[2] += 1,
+                            Err(err) => return Err(err),
+                            Ok(n) if n != pending.as_ref().unwrap().len() => drops[2] += 1,
+                            Ok(_) => {}
+                        }
+                        pending = None;
+                    }
+                    accepted = tcp_listener.next() => {
+                        let (stream, local, remote) = accepted.ok_or(io::ErrorKind::BrokenPipe)?;
+                        let hijack = hijack_dns(&dns_targets, remote.ip(), remote.port());
+                        tasks.spawn(async move {
+                            if hijack {
+                                if let Some(tunnel) = engine::tunnel() {
+                                    let owner = tcp_dns_owner(tunnel.clone(), local, remote);
+                                    let _ = meow_dns::server::serve_tcp_with_uid_lookup(
+                                        stream, tunnel.resolver_slot(), owner,
+                                    ).await;
+                                }
+                            } else {
+                                dispatch_tcp(stream, local, remote).await;
                             }
-                        }
-                        None => break,
+                        });
                     }
-                }
-                pkt = stack.next() => {
-                    match pkt {
-                        Some(Ok(frame)) => { let _ = egress_tx_lwip.send(frame); }
-                        Some(Err(e)) => {
-                            logging::bridge_log(&format!("stack recv error: {}", e));
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                accepted = tcp_listener.next() => {
-                    match accepted {
-                        Some((stream, local_addr, remote_addr)) => {
-                            let hijack = hijack_dns(&dns_targets, remote_addr.ip(), remote_addr.port());
-                            let handle = tokio::spawn(async move {
-                                if hijack {
-                                    if let Some(tunnel) = engine::tunnel() {
-                                        let owner = tcp_dns_owner(tunnel.clone(), local_addr, remote_addr);
-                                        let _ = meow_dns::server::serve_tcp_with_uid_lookup(
-                                            stream, tunnel.resolver_slot(), owner,
-                                        ).await;
+                    udp_pkt = udp_read.next() => {
+                        let (payload, src, dst) = udp_pkt.ok_or(io::ErrorKind::BrokenPipe)?;
+                        if hijack_dns(&dns_targets, dst.ip(), dst.port()) {
+                            let Ok(permit) = dns_slots.clone().try_acquire_owned() else {
+                                warn_capped(&DNS_CAP_LOG_LAST_MS, "tun2socks: DNS burst cap reached");
+                                continue;
+                            };
+                            let reply_tx = udp_reply_tx.clone();
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                if let Some(tunnel) = engine::tunnel() {
+                                    let deadline = Instant::now() + DNS_TASK_TIMEOUT;
+                                    let uid = pending_dns_uid(&tunnel, src, dst, deadline);
+                                    if let Ok(response) = DnsServer::handle_query_with_deadline(
+                                        &payload, &tunnel.resolver(), uid, deadline,
+                                    ).await {
+                                        let _ = reply_tx.send((Bytes::from(response), dst, src)).await;
                                     }
-                                } else {
-                                    dispatch_tcp(stream, local_addr, remote_addr).await;
                                 }
                             });
-                            track_flow_task(&flow_tasks_lwip, handle);
-                        }
-                        None => break,
-                    }
-                }
-                udp_pkt = udp_read.next() => {
-                    match udp_pkt {
-                        Some((payload, src, dst)) => {
-                            let reply_tx = udp_reply_tx_lwip.clone();
-                            let readers = reply_readers_lwip.clone();
-                            let hijack = hijack_dns(&dns_targets, dst.ip(), dst.port());
-                            let semaphore = dns_sem.clone();
-                            let handle = tokio::spawn(async move {
-                                if hijack {
-                                    let Ok(_permit) = semaphore.try_acquire_owned() else {
-                                        warn_capped(&DNS_CAP_LOG_LAST_MS, "tun2socks: DNS burst cap reached");
-                                        return;
-                                    };
-                                    if let Some(tunnel) = engine::tunnel() {
-                                        let deadline = Instant::now() + DNS_TASK_TIMEOUT;
-                                        let uid = pending_dns_uid(&tunnel, src, dst, deadline);
-                                        if let Ok(response) = DnsServer::handle_query_with_deadline(
-                                            &payload, &tunnel.resolver(), uid, deadline,
-                                        ).await {
-                                            let _ = reply_tx.send((Bytes::from(response), dst, src)).await;
-                                        }
-                                    }
-                                } else {
-                                    dispatch_udp(&payload, src, dst, &reply_tx, &readers).await;
+                        } else {
+                            let Ok(charge) = budget.clone().try_acquire_many_owned(payload.len().max(256) as u32) else {
+                                drops[0] += 1;
+                                continue;
+                            };
+                            let key = (src, dst);
+                            let mut writers = senders.lock();
+                            if let Some(sender) = writers.idle.remove(&key) {
+                                writers.busy.insert(key, sender);
+                            }
+                            if let Some(sender) = writers.busy.get(&key).filter(|tx| !tx.is_closed()) {
+                                if sender.try_send((payload, charge)).is_err() {
+                                    drops[0] += 1;
                                 }
-                            });
-                            track_flow_task(&flow_tasks_lwip, handle);
+                                continue;
+                            }
+                            if writers.busy.len() + writers.idle.len() >= UDP_WORKER_CAP
+                                && !writers.busy.contains_key(&key)
+                                && writers.idle.pop_first().is_none()
+                            {
+                                drops[0] += 1;
+                                continue;
+                            }
+                            let (tx, rx) = mpsc::channel(UDP_QUEUE_CAP);
+                            writers.busy.insert(key, tx);
+                            tasks.spawn(udp_worker(key, (payload, charge), rx, senders.clone(),
+                                udp_reply_tx.clone(), readers.clone()));
                         }
-                        None => break,
                     }
-                }
-                msg = udp_reply_rx.recv() => {
-                    match msg {
-                        Some(msg) => {
-                            if let Err(e) = udp_write.send_to(&msg.0, &msg.1, &msg.2) {
-                                logging::bridge_log(&format!("tun2socks: UDP reply send error: {}", e));
-                                break;
+                    Some((data, from, to)) = udp_reply_rx.recv() => {
+                        if let Err(err) = udp_write.send_to(&data, &from, &to) {
+                            if err.kind() == io::ErrorKind::WouldBlock {
+                                drops[1] += 1;
+                            } else {
+                                return Err(err);
                             }
                         }
-                        None => break,
                     }
                 }
             }
+        };
+        if TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            tokio::select! {
+                _ = &mut stopped => Ok(()),
+                result = pump => result,
+            }
         }
-    });
+    };
+    tasks.shutdown().await;
+    // Dropping the pump closes the reply channel. Wait for readers to
+    // compare-and-remove their own NAT sessions before a reload can reuse them.
+    let mut replies = std::mem::take(&mut readers.lock().tasks);
+    while replies.join_next().await.is_some() {}
+    let _ = core_done.wait_for(|done| *done).await;
+    let udp_replies = readers.lock().reply_drops;
+    if drops != [0; 3] || udp_replies != 0 {
+        warn!(
+            udp_replies,
+            udp_ingress = drops[0],
+            udp_stack = drops[1],
+            tun_write = drops[2],
+            "TUN packet drops"
+        );
+    }
+    result
+}
 
-    let tun_writer_handle = tokio::spawn(async move {
-        while let Some(pkt) = egress_rx.recv().await {
-            let mut retries = 0u32;
-            loop {
-                let written = unsafe { libc::write(fd, pkt.as_ptr() as *const c_void, pkt.len()) };
-                if written >= 0 {
-                    break;
-                }
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if errno == libc::EAGAIN && retries < 3 {
-                    retries += 1;
-                    tokio::task::yield_now().await;
-                    continue;
-                }
+// One ordered writer per tuple coalesces startup dials. Keep an idle writer
+// warm for up to a second only when dispatch obtained a NAT session.
+async fn udp_worker(
+    key: NatKey,
+    mut current: QueuedDatagram,
+    mut rx: mpsc::Receiver<QueuedDatagram>,
+    senders: Senders,
+    reply_tx: mpsc::Sender<UdpMsg>,
+    readers: ReplyReaders,
+) {
+    loop {
+        let live = dispatch_udp(&current.0, key.0, key.1, &reply_tx, &readers).await;
+        drop(current);
+        if let Ok(packet) = rx.try_recv() {
+            current = packet;
+            continue;
+        }
+        {
+            let mut writers = senders.lock();
+            // Check again under the enqueue lock before advertising an idle slot.
+            if let Ok(packet) = rx.try_recv() {
+                current = packet;
+                continue;
+            }
+            let Some(sender) = writers.busy.remove(&key) else {
+                break;
+            };
+            if !live {
                 break;
             }
+            writers.idle.insert(key, sender);
         }
-    });
-
-    // TUN reader: feeds raw IP packets into lwIP. It sleeps in
-    // epoll until the fd is readable: an idle VPN must not keep waking the
-    // CPU, as polling the fd every 200 µs did (~750 wakeups a second).
-    let tun_reader_handle = tokio::spawn(async move {
-        // Taken before the flag is read: notify_waiters() reaches a Notified
-        // from the moment it exists, so a stop() in between is not lost.
-        let stopped = TUN2SOCKS_STOP_NOTIFY.notified();
-        tokio::pin!(stopped);
-        if TUN2SOCKS_STOP_REQUESTED.load(Ordering::SeqCst) {
-            return;
-        }
-        // Dropped when this task ends, which stop() waits for, so the fd
-        // leaves epoll before the owned duplicate is closed.
-
-        let mut read_buf = vec![0u8; 65535];
-
-        loop {
-            let mut ready = tokio::select! {
-                _ = &mut stopped => break,
-                ready = tun.readable() => match ready {
-                    Ok(ready) => ready,
-                    Err(e) => {
-                        logging::bridge_log(&format!("tun2socks: TUN poll error: {}", e));
+        current = match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(_) => {
+                let mut writers = senders.lock();
+                match rx.try_recv() {
+                    Ok(packet) => packet,
+                    // An evicted writer must not remove its replacement.
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        writers.idle.remove(&key);
                         break;
                     }
-                },
-            };
-
-            loop {
-                let n =
-                    unsafe { libc::read(fd, read_buf.as_mut_ptr() as *mut c_void, read_buf.len()) };
-                if n <= 0 {
-                    // EAGAIN: drained. Any other failure also waits for the
-                    // next packet rather than retrying at once, which would
-                    // spin.
-                    ready.clear_ready();
-                    break;
-                }
-                let n = n as usize;
-                let ip_data = &read_buf[..n];
-
-                let frame: AnyIpPktFrame = ip_data.to_vec();
-                match stack_ingress_tx.try_send(frame) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(frame)) => {
-                        let _ = stack_ingress_tx.send(frame).await;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return,
                 }
             }
-        }
-    });
-
-    let _ = tun_reader_handle.await;
-
-    abort_flow_tasks(&flow_tasks).await;
-    drop(udp_reply_tx);
-    let _ = lwip_handle.await;
-    abort_flow_tasks(&flow_tasks).await;
-    tun_writer_handle.abort();
-    let _ = tun_writer_handle.await;
-
-    let _ = core_done.wait_for(|done| *done).await;
-    logging::bridge_log("tun2socks: exiting");
-    Ok(())
-}
-
-fn track_flow_task(flow_tasks: &FlowTasks, handle: JoinHandle<()>) {
-    let mut tasks = flow_tasks.lock();
-    tasks.retain(|task| !task.is_finished());
-    tasks.push(handle);
-}
-
-async fn abort_flow_tasks(flow_tasks: &FlowTasks) {
-    let tasks = {
-        let mut tasks = flow_tasks.lock();
-        tasks.drain(..).collect::<Vec<_>>()
-    };
-    for task in tasks {
-        task.abort();
-        let _ = task.await;
+        };
     }
 }
 
@@ -568,9 +627,9 @@ async fn dispatch_udp(
     dst: SocketAddr,
     reply_tx: &mpsc::Sender<UdpMsg>,
     reply_readers: &ReplyReaders,
-) {
+) -> bool {
     let Some(tunnel) = engine::tunnel() else {
-        return;
+        return false;
     };
     let inner = tunnel.inner();
 
@@ -593,14 +652,14 @@ async fn dispatch_udp(
         inner.pre_handle_metadata(&mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
-        return;
+        return false;
     }
     inner.pre_resolve(&mut metadata).await;
     if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
         metadata.dst_ip = inner.resolver().resolve_ip_real(&metadata.host).await;
     }
     let Some(resolved_ip) = metadata.dst_ip else {
-        return;
+        return false;
     };
     let key = (src, SocketAddr::new(resolved_ip, metadata.dst_port));
 
@@ -616,17 +675,18 @@ async fn dispatch_udp(
     meow_tunnel::udp::handle_udp(inner, payload, src, metadata).await;
 
     let Some(session) = inner.nat_table.get(&key).map(|r| Arc::clone(r.value())) else {
-        return;
+        return false;
     };
     {
         let mut readers = reply_readers.lock();
         if readers
+            .sessions
             .get(&key)
             .is_some_and(|served| Arc::ptr_eq(served, &session))
         {
-            return;
+            return true;
         }
-        readers.insert(key, Arc::clone(&session));
+        readers.sessions.insert(key, Arc::clone(&session));
     }
 
     spawn_udp_reply_reader(
@@ -638,6 +698,7 @@ async fn dispatch_udp(
         reply_readers.clone(),
         Arc::clone(inner),
     );
+    true
 }
 
 fn spawn_udp_reply_reader(
@@ -649,8 +710,11 @@ fn spawn_udp_reply_reader(
     reply_readers: ReplyReaders,
     tunnel_inner: Arc<meow_tunnel::tunnel::TunnelInner>,
 ) {
-    tokio::spawn(async move {
-        let relay = relay_udp_replies(&session, app_src, app_dst, &reply_tx);
+    let mut state = reply_readers.lock();
+    while state.tasks.try_join_next().is_some() {}
+    let reply_readers = reply_readers.clone();
+    state.tasks.spawn(async move {
+        let relay = relay_udp_replies(&session, app_src, app_dst, &reply_tx, &reply_readers);
         tokio::pin!(relay);
         // The read is polled in place rather than raced against a timeout:
         // cancelling a read mid-datagram would desync a stream-framed
@@ -660,6 +724,7 @@ fn spawn_udp_reply_reader(
         loop {
             tokio::select! {
                 () = &mut relay => break,
+                _ = reply_tx.closed() => break,
                 _ = check.tick() => {
                     // Stop once the session left the NAT table (swept, failed
                     // a write, flushed) or went idle both ways.
@@ -680,10 +745,11 @@ fn spawn_udp_reply_reader(
             .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
         let mut readers = reply_readers.lock();
         if readers
+            .sessions
             .get(&key)
             .is_some_and(|served| Arc::ptr_eq(served, &session))
         {
-            readers.remove(&key);
+            readers.sessions.remove(&key);
         }
     });
 }
@@ -695,16 +761,16 @@ async fn relay_udp_replies(
     app_src: SocketAddr,
     app_dst: SocketAddr,
     reply_tx: &mpsc::Sender<UdpMsg>,
+    readers: &ReplyReaders,
 ) {
     let mut buf = vec![0; 65535];
     while let Ok((n, _)) = session.conn.read_packet(&mut buf).await {
         // Replies are activity too: refresh the NAT sweeper's idle clock.
         session.touch();
-        if reply_tx
-            .try_send((Bytes::copy_from_slice(&buf[..n]), app_dst, app_src))
-            .is_err()
-        {
-            break;
+        match reply_tx.try_reserve() {
+            Ok(slot) => slot.send((Bytes::copy_from_slice(&buf[..n]), app_dst, app_src)),
+            Err(mpsc::error::TrySendError::Full(_)) => readers.lock().reply_drops += 1,
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
 }

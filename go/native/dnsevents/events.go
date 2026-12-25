@@ -48,7 +48,7 @@ type pendingEvent struct {
 }
 
 func (e pendingEvent) format() Event {
-	if e.Rcode != nil {
+	if e.Rcode != nil && e.Answers == nil {
 		answers := make([]answer, 0, len(e.wireAnswers))
 		for _, record := range e.wireAnswers {
 			header := record.Header()
@@ -57,7 +57,6 @@ func (e pendingEvent) format() Event {
 		}
 		e.Answers = &answers
 	}
-	e.Upstream = e.origin.upstreamAddress()
 	if e.UID != nil {
 		e.UIDSource = "socket"
 	}
@@ -160,15 +159,17 @@ func StopCollection() {
 
 func Subscribe() ([]Event, <-chan Event, func(), bool) {
 	stream.Lock()
-	defer stream.Unlock()
 	queue := active.Load()
 	if queue == nil {
+		stream.Unlock()
 		return nil, nil, nil, false
 	}
 	listener := make(chan Event, eventQueueCapacity)
 	stream.listeners[listener] = struct{}{}
 	subscribed.Store(true)
-	return queue.snapshot(), listener, func() {
+	history := queue.snapshot()
+	stream.Unlock()
+	return formatHistory(history), listener, func() {
 		stream.Lock()
 		delete(stream.listeners, listener)
 		subscribed.Store(len(stream.listeners) != 0)
@@ -261,8 +262,15 @@ func (o *Observation) Finish(query *D.Msg, response *D.Msg, err error) {
 	o.queue.events <- event
 }
 
-func publish(queue *eventQueue, event Event) {
+func publish(queue *eventQueue, event pendingEvent) {
 	stream.Lock()
+	if len(stream.listeners) != 0 {
+		// Commit the sequence number and ring slot only after formatting.
+		// A subscriber joining in between will receive the live event.
+		stream.Unlock()
+		event = pendingEvent{Event: event.format()}
+		stream.Lock()
+	}
 	defer stream.Unlock()
 	if active.Load() != queue {
 		return
@@ -271,7 +279,7 @@ func publish(queue *eventQueue, event Event) {
 	event.Seq = stream.seq
 	queue.remember(event)
 	for listener := range stream.listeners {
-		sendLatest(listener, event)
+		sendLatest(listener, event.Event)
 	}
 }
 

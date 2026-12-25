@@ -137,10 +137,10 @@ index 5fbbbf5..ce094c7 100644
 
 diff --git a/crates/meow-dns/src/events.rs b/crates/meow-dns/src/events.rs
 new file mode 100644
-index 0000000..addabc8
+index 0000000..9128d6a
 --- /dev/null
 +++ b/crates/meow-dns/src/events.rs
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,630 @@
 +//! Structured events for client DNS requests. The controller subscribes to a
 +//! bounded feed so publishing an event never waits for an HTTP reader.
 +use crate::client::DnsClient;
@@ -203,6 +203,8 @@ index 0000000..addabc8
 +#[derive(Serialize)]
 +#[serde(rename_all = "camelCase")]
 +pub struct Event {
++    #[serde(skip)]
++    deferred_response: Option<Vec<u8>>,
 +    seq: u64,
 +    time: u64,
 +    delay: u64,
@@ -230,9 +232,33 @@ index 0000000..addabc8
 +const HISTORY_CAPACITY: usize = 1_000;
 +const PENDING_CAPACITY: usize = 64;
 +
++// Live events share the already formatted value. Only deferred replies need
++// a per-entry lock, released before the subscriber serializes the event.
++#[derive(Clone)]
++enum StoredEvent {
++    Ready(Arc<Event>),
++    Deferred(Arc<parking_lot::Mutex<Arc<Event>>>),
++}
++
++impl StoredEvent {
++    fn ready(self) -> Arc<Event> {
++        match self {
++            Self::Ready(event) => event,
++            Self::Deferred(entry) => {
++                let mut event = entry.lock();
++                // The inner Arc is private until the first decode takes the bytes.
++                if let Some(unique) = Arc::get_mut(&mut event) {
++                    unique.decode_response();
++                }
++                Arc::clone(&event)
++            }
++        }
++    }
++}
++
 +struct EventFeed {
-+    history: VecDeque<Arc<Event>>,
-+    live: broadcast::Sender<Arc<Event>>,
++    history: VecDeque<StoredEvent>,
++    live: broadcast::Sender<StoredEvent>,
 +    closed: bool,
 +}
 +
@@ -242,11 +268,15 @@ index 0000000..addabc8
 +            return;
 +        }
 +        event.seq = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-+        let event = Arc::new(event);
++        let event = if event.deferred_response.is_some() {
++            StoredEvent::Deferred(Arc::new(parking_lot::Mutex::new(Arc::new(event))))
++        } else {
++            StoredEvent::Ready(Arc::new(event))
++        };
 +        if self.history.len() == HISTORY_CAPACITY {
 +            self.history.pop_front();
 +        }
-+        self.history.push_back(Arc::clone(&event));
++        self.history.push_back(event.clone());
 +        let _ = self.live.send(event);
 +    }
 +}
@@ -305,18 +335,18 @@ index 0000000..addabc8
 +}
 +
 +pub struct Subscription {
-+    history: std::vec::IntoIter<Arc<Event>>,
-+    receiver: broadcast::Receiver<Arc<Event>>,
++    history: std::vec::IntoIter<StoredEvent>,
++    receiver: broadcast::Receiver<StoredEvent>,
 +}
 +
 +impl Subscription {
 +    pub async fn recv(&mut self) -> Option<Arc<Event>> {
 +        if let Some(event) = self.history.next() {
-+            return Some(event);
++            return Some(event.ready());
 +        }
 +        loop {
 +            match self.receiver.recv().await {
-+                Ok(event) => return Some(event),
++                Ok(event) => return Some(event.ready()),
 +                Err(broadcast::error::RecvError::Lagged(_)) => continue,
 +                Err(broadcast::error::RecvError::Closed) => return None,
 +            }
@@ -559,15 +589,12 @@ index 0000000..addabc8
 +            (question.name.to_ascii(), u16::from(question.query_type))
 +        }
 +    };
-+    let response = event
-+        .response
-+        .as_deref()
-+        .and_then(|bytes| Message::from_vec(bytes).ok());
 +    let uid = match event.uid {
 +        QueryUid::Known(uid) => uid,
 +        QueryUid::Pending { .. } | QueryUid::Connection(_) => None,
 +    };
-+    Some(Event {
++    let mut result = Event {
++        deferred_response: event.response,
 +        seq: 0,
 +        time: event
 +            .completed
@@ -577,17 +604,40 @@ index 0000000..addabc8
 +        delay: event.delay,
 +        qname,
 +        qtype,
-+        status: if response.is_some() {
-+            "answered"
-+        } else if event.timed_out {
-+            "timeout"
-+        } else {
-+            "failed"
-+        },
-+        rcode: response
++        status: if event.timed_out { "timeout" } else { "failed" },
++        rcode: None,
++        answers: None,
++        answer_source: event.origin.source,
++        upstream: event.origin.upstream.as_deref().and_then(upstream_address),
++        route: event.origin.route,
++        outbound_tag: event.origin.outbound_tag,
++        uid,
++        uid_source: uid.map(|_| "socket"),
++    };
++    // Retain at most the existing answer budget as raw data per history entry.
++    // A subscription can start during publication, so recv handles both paths.
++    if has_subscribers()
++        || result
++            .deferred_response
 +            .as_ref()
-+            .map(|msg| u16::from(msg.metadata.response_code)),
-+        answers: response.map(|msg| {
++            .is_some_and(|v| v.len() > 8192)
++    {
++        result.decode_response();
++    }
++    Some(result)
++}
++
++impl Event {
++    fn decode_response(&mut self) {
++        let Some(bytes) = self.deferred_response.take() else {
++            return;
++        };
++        let Ok(msg) = Message::from_vec(&bytes) else {
++            return;
++        };
++        self.status = "answered";
++        self.rcode = Some(u16::from(msg.metadata.response_code));
++        self.answers = Some({
 +            let mut remaining = 8 * 1024_usize;
 +            msg.answers
 +                .iter()
@@ -603,14 +653,8 @@ index 0000000..addabc8
 +                    })
 +                })
 +                .collect()
-+        }),
-+        answer_source: event.origin.source,
-+        upstream: event.origin.upstream.as_deref().and_then(upstream_address),
-+        route: event.origin.route,
-+        outbound_tag: event.origin.outbound_tag,
-+        uid,
-+        uid_source: uid.map(|_| "socket"),
-+    })
++        });
++    }
 +}
 +
 +fn record_data(data: &RData) -> String {
