@@ -73,14 +73,14 @@ func QueryGroupDelay(name string, url string, timeoutMillis int, expectedStatusT
 		return nil, fmt.Errorf("group `%s` has invalid type %s", name, p.Type().String())
 	}
 
-	if selectAble, ok := p.Adapter().(outboundgroup.SelectAble); ok && p.Type() != C.Selector {
-		selectAble.ForceSet("")
-		cachefile.Cache().SetSelected(p.Name(), "")
-	}
-
 	expectedStatus, err := utils.NewUnsignedRanges[uint16](expectedStatusText)
 	if err != nil {
 		return nil, err
+	}
+
+	if selectAble, ok := group.(outboundgroup.SelectAble); ok && p.Type() != C.Selector {
+		selectAble.ForceSet("")
+		cachefile.Cache().SetSelected(p.Name(), "")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeoutMillis))
