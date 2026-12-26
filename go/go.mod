@@ -7,6 +7,7 @@ require (
 	github.com/metacubex/chi v0.1.1
 	github.com/metacubex/http v0.1.8
 	github.com/metacubex/mihomo v1.19.36
+	github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181
 	github.com/miekg/dns v1.1.63
 	go.uber.org/automaxprocs v1.6.0
 	golang.org/x/sync v0.24.0
@@ -96,7 +97,6 @@ require (
 	github.com/metacubex/sing-wireguard v0.0.0-20261002050126-e5fa1a607406 // indirect
 	github.com/metacubex/smux v0.0.0-20260105030934-d0c8756d3141 // indirect
 	github.com/metacubex/ssh v0.1.1 // indirect
-	github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181 // indirect
 	github.com/metacubex/tailscale-wireguard-go v0.0.0-20260725073821-e61ab99cede2 // indirect
 	github.com/metacubex/tfo-go v0.0.0-20261223020103-e3b22b78be54 // indirect
 	github.com/metacubex/tls v0.1.9 // indirect

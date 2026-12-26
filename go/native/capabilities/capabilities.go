@@ -15,6 +15,7 @@ func Snapshot() map[string]any {
 		"libclashFacade": true, "isolatedValidation": false, "dnsOutbound": true,
 		"tunDnsTcp": true, "tunDnsUdp": true,
 		"dnsEvents":                      1,
+		"tailscale":                      1,
 		"proxyIpProbe":                   true,
 		"ageIdentities":                  []string{"X25519", "Hybrid"},
 		"tunStacks":                      []string{"system", "gvisor", "mixed", "mips"},

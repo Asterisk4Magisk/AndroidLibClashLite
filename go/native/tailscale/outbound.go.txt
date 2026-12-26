@@ -1,0 +1,49 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+//go:build with_gvisor && !no_tailscale
+
+package outbound
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/tailscale/client/local"
+)
+
+// TailscaleTarget resolves only the named leaf, never a selector's current node.
+func TailscaleTarget(adapter C.ProxyAdapter) *Tailscale {
+	if wrapper, ok := adapter.(*autoCloseProxyAdapter); ok {
+		adapter = wrapper.ProxyAdapter
+	}
+	if mux, ok := adapter.(*SingMux); ok {
+		adapter = mux.ProxyAdapter
+	}
+	target, _ := adapter.(*Tailscale)
+	return target
+}
+
+func (t *Tailscale) ControlReady() <-chan struct{} { return t.backendInitCh }
+
+// LocalClient starts tsnet on demand. Wait for Mihomo to initialize it first.
+func (t *Tailscale) ControlClient(ctx context.Context) (*local.Client, error) {
+	if err := t.waitBackendInitialized(ctx); err != nil {
+		return nil, err
+	}
+	return t.server.LocalClient()
+}
+
+// A self-hosted control server can return a login URL on any domain.
+var tailscaleSecret = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://|tskey-)[^\s"<>]+`)
+
+func safeTailscaleLog(authKey, format string, args ...any) string {
+	line := fmt.Sprintf(format, args...)
+	if authKey != "" {
+		line = strings.ReplaceAll(line, authKey, "[redacted]")
+	}
+	return tailscaleSecret.ReplaceAllString(line, "[redacted]")
+}

@@ -9,6 +9,7 @@ import (
 	profile "cfa/native/config"
 	_ "cfa/native/dnsevents/api"
 	_ "cfa/native/proxyip/api"
+	_ "cfa/native/tailscale"
 	"github.com/metacubex/mihomo/config"
 )
 

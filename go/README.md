@@ -137,6 +137,38 @@ loopback controller. Send the usual controller credentials and
   collecting. Delivery is best effort. Mihomo limits answers to 64 records
   or 8 KiB of uncompressed DNS record data.
 
+### Tailscale management
+
+AsteriskMETA shows the Tailscale button in Connection Monitor when the
+bundled Mihomo core advertises version 1 or later of the `tailscale`
+capability and the active proxy list includes a top-level Tailscale proxy
+defined in the YAML profile. While the service is running, users can view
+devices, check peer latency and switch exit nodes without editing the profile.
+
+Use the same local controller and token with the proxy name from the profile.
+Management requests leave idle proxies dormant.
+
+- `GET /asterisk/tailscale/events?name=...` streams NDJSON snapshots until the
+  runtime changes or the client disconnects. URL-encode the name. An idle
+  proxy reports `Stopped` until Mihomo initializes its backend. An initialization
+  failure reports `Unavailable` for that proxy.
+- Snapshots contain `name`, `state`, `networkName`, `magicDnsSuffix`,
+  `exitNodeId`, nullable `self` and `peers`.
+  An unavailable exit retains its ID, or `unresolved` if only a preference is
+  known. An empty ID means no exit is selected.
+  Each peer has `id`, `hostName`, `dnsName`, `os`, `ips`, `online`,
+  `exitNodeOption`, `lastSeen` and `keyExpiry` (Unix seconds, zero if unknown).
+  Peers with expired keys are treated as offline.
+- `POST /asterisk/tailscale` requires a running backend and a JSON body with
+  `name`, `action` and `peerId` (the stable ID of an online peer).
+  - `ping` returns `latencyMs`, `endpoint`, `peerRelay`, `derpRegionId` and
+    `derpRegionCode`.
+  - `exit` selects an eligible peer or clears the selection when `peerId` is
+    empty. It returns `{}` on success. Follow the stream for the actual
+    selection. This edits the running backend's preferences, which tsnet
+    may write to its state directory. Mihomo applies the profile again on
+    startup. The profile file stays unchanged.
+
 ## Standalone CLI
 
 Enable native extraction in the app (`packaging.jniLibs.useLegacyPackaging = true`).

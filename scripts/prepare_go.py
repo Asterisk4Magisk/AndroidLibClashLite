@@ -42,6 +42,11 @@ def prepare_sources(repo, work, core):
 
     patch_proxy_ip(patch)
     patch_dns_events(patch)
+    # tsnet sends sign-in URLs to the user and debug loggers.
+    for level in ('Infoln', 'Debugln'):
+        patch('adapter/outbound/tailscale.go',
+              f'log.{level}("[Tailscale](%s) %s", option.Name, fmt.Sprintf(format, args...))',
+              f'log.{level}("[Tailscale](%s) %s", option.Name, safeTailscaleLog(option.AuthKey, format, args...))')
 
     patch('listener/socks/tcp.go', '\tcase socks5.Version:\n',
           '\tcase FlowHeaderByte:\n\t\tHandleFlow(bufConn, tunnel, store, additions...)\n\tcase socks5.Version:\n')
@@ -223,6 +228,13 @@ func (m *Metadata) SourceValid() bool {''')
     replacement.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(repo / 'native/profilecache/cachefile_reset.go.txt', replacement)
     replacements[str(cache_reset)] = str(replacement)
+    tailscale = core / 'adapter/outbound/asterisk_tailscale.go'
+    if tailscale.exists():
+        raise ValueError(f'Upstream changed: {tailscale.name} now exists')
+    replacement = work / 'overlay' / tailscale.relative_to(core)
+    replacement.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(repo / 'native/tailscale/outbound.go.txt', replacement)
+    replacements[str(tailscale)] = str(replacement)
     flow_inbound = core / 'listener/socks/asterisk_flow.go'
     replacement = work / 'overlay/listener/socks/asterisk_flow.go'
     replacement.parent.mkdir(parents=True, exist_ok=True)

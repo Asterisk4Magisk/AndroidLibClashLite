@@ -19,6 +19,7 @@ import (
 	_ "cfa/native/dnsevents/api"
 	_ "cfa/native/proxyip/api"
 	"cfa/native/systemdns"
+	_ "cfa/native/tailscale"
 )
 
 // AndroidMihomoCLI_v1 is only for a standalone process, never a JNI caller.
