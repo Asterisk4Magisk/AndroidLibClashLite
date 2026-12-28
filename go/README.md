@@ -216,6 +216,20 @@ host app.
 
 Build with `scripts/build_go.py`.
 
+## ROOT sleep support
+
+Asteriskd queues the initial sleep state on the standalone ROOT CLI's private
+Unix stream (`ASTERISK_POWER_FD`) before launch. The CLI never waits for it.
+Byte `1` defers AutoSwitch rounds, periodic health checks and scheduled provider
+and GEO updates. Byte `0` or a closed channel restores normal scheduling.
+Missed health checks are discarded. Scheduled updates wait for resume and
+follow Mihomo's timers and retry policy, even if a manual refresh ran during
+sleep. An interrupted AutoSwitch scan lets pending network requests finish
+and discards the incomplete selection decision. Initial
+provider loading, user requests, dial-failure recovery, forwarding, DNS and
+protocol keepalives stay available. JNI and unsupervised cores do not require
+the stream.
+
 ## Auto-switch
 
 The core can replace a failed node selected in a manual `select` group with a

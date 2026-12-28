@@ -1,0 +1,102 @@
+diff --git a/crates/meow-common/src/lib.rs b/crates/meow-common/src/lib.rs
+--- a/crates/meow-common/src/lib.rs
++++ b/crates/meow-common/src/lib.rs
+@@ -18,6 +18,36 @@
+ /// Deliberately the Unix epoch, not mihomo's `"0001-01-01T00:00:00Z"`
+ /// (Go's zero `time.Time`) — see the compat doc.
+ pub const EPOCH_RFC3339: &str = "1970-01-01T00:00:00Z";
++
++/// None defers optional work. A resume instant distinguishes a missed probe
++/// from a fresh tick even when a task did not run during sleep.
++pub type PowerWatch = tokio::sync::watch::Receiver<Option<tokio::time::Instant>>;
++pub static POWER_WATCH: std::sync::OnceLock<PowerWatch> = std::sync::OnceLock::new();
++
++/// Returns whether the scheduled deadline passed during sleep.
++pub async fn background_tick(ticker: &mut tokio::time::Interval) -> bool {
++    if let Some(state) = POWER_WATCH.get() {
++        let mut state = state.clone();
++        while state.wait_for(Option::is_some).await.is_ok() {
++            tokio::select! {
++                biased;
++                result = state.changed() => if result.is_err() { break; },
++                at = ticker.tick() => if let Some(resumed) = *state.borrow() {
++                    return at < resumed;
++                },
++            }
++        }
++    }
++    ticker.tick().await;
++    false
++}
++
++/// Drop a missed probe instead of testing every group on wake.
++pub async fn background_probe(ticker: &mut tokio::time::Interval) {
++    while background_tick(ticker).await {
++        ticker.reset();
++    }
++}
+ 
+ pub mod acl;
+ pub mod adapter;
+diff --git a/crates/meow-config/src/proxy_provider_refresh.rs b/crates/meow-config/src/proxy_provider_refresh.rs
+--- a/crates/meow-config/src/proxy_provider_refresh.rs
++++ b/crates/meow-config/src/proxy_provider_refresh.rs
+@@ -285,7 +285,7 @@
+     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+     ticker.tick().await; // skip the immediate first tick
+     loop {
+-        ticker.tick().await;
++        meow_common::background_tick(&mut ticker).await;
+         // Weak like the rule-provider loop: a supervisor that outlives its
+         // embedder's registry must not pin the map (and transitively a
+         // provider's whole slot + dialer registry) forever — the task exits
+@@ -339,7 +339,7 @@
+         drop(registry);
+         let Some(provider) = provider else {
+             debug!(provider = %name, "proxy-provider gone; health-check task idle until reconcile aborts it");
+-            ticker.tick().await;
++            meow_common::background_probe(&mut ticker).await;
+             continue;
+         };
+         // `health_check` is fixed at provider build — once absent it can
+@@ -357,7 +357,7 @@
+             biased;
+             _ = provider.members_changed().notified() => {}
+             _ = std::future::ready(()), if startup => {}
+-            _ = ticker.tick() => {
++            _ = meow_common::background_probe(&mut ticker) => {
+                 if provider.usage.as_ref().is_some_and(|usage| !usage.used_within(interval)) {
+                     continue;
+                 }
+diff --git a/crates/meow-config/src/rule_provider_refresh.rs b/crates/meow-config/src/rule_provider_refresh.rs
+--- a/crates/meow-config/src/rule_provider_refresh.rs
++++ b/crates/meow-config/src/rule_provider_refresh.rs
+@@ -188,7 +188,7 @@
+     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+     ticker.tick().await; // skip the immediate first tick
+     loop {
+-        ticker.tick().await;
++        meow_common::background_tick(&mut ticker).await;
+         // Weak like the health-check loop: a supervisor that outlives its
+         // embedder's registry must not pin the map (and transitively a
+         // proxy-registry generation via `FetchContext`) forever — the
+diff --git a/crates/meow-tunnel/src/health_check.rs b/crates/meow-tunnel/src/health_check.rs
+--- a/crates/meow-tunnel/src/health_check.rs
++++ b/crates/meow-tunnel/src/health_check.rs
+@@ -97,8 +97,15 @@
+         ticker.tick().await;
+     }
+ 
++    // Keep the initial non-lazy selection check independent of periodic work.
++    let mut initial = !spec.lazy;
+     loop {
+-        ticker.tick().await;
++        if initial {
++            initial = false;
++            ticker.tick().await;
++        } else {
++            meow_common::background_probe(&mut ticker).await;
++        }
+ 
+         // Weak capture: a tunnel that no external handle pins means the
+         // embedder dropped it — stop probing instead of keeping

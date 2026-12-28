@@ -42,6 +42,7 @@ def prepare_sources(repo, work, core):
 
     patch_proxy_ip(patch)
     patch_dns_events(patch)
+    patch_background_tasks(patch)
     # tsnet sends sign-in URLs to the user and debug loggers.
     for level in ('Infoln', 'Debugln'):
         patch('adapter/outbound/tailscale.go',
@@ -249,6 +250,31 @@ func (m *Metadata) SourceValid() bool {''')
     overlay = work / 'overlay.json'
     overlay.write_text(json.dumps({'Replace': replacements}), encoding='utf-8')
     return source, overlay
+
+
+def patch_background_tasks(patch):
+    # Touch only automatic scheduling. Initial data, explicit API calls and
+    # recovery health checks on failed dials use the original direct paths.
+    health = 'adapter/provider/healthcheck.go'
+    fetcher = 'component/resource/fetcher.go'
+    geo = 'component/updater/update_geo.go'
+    for path in (health, fetcher, geo):
+        patch(path, 'import (', 'import (\n\t"cfa/native/powerhint"')
+
+    # Discard missed probes without restarting the clock at each maintenance window.
+    patch(health, '\tfor {\n\t\tselect {\n\t\tcase <-ticker.C:',
+          '\tdefer ticker.Stop()\n\tfor powerhint.NextCheck(ticker.C, hc.ctx.Done()) {')
+    patch(health, '\n\t\tcase <-hc.ctx.Done():\n\t\t\tticker.Stop()\n\t\t\treturn\n\t\t}', '')
+
+    # Gate due work only. Upstream owns the timers and retry backoff.
+    patch(fetcher, 'if forceUpdate {', 'if forceUpdate && powerhint.Wait(f.ctx) {')
+    patch(fetcher, 'case <-timer.C:',
+          'case <-timer.C:\n\t\t\tif !powerhint.Wait(f.ctx) { return }')
+    patch(geo, 'if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {',
+          'if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {\n'
+          '\t\t\tpowerhint.Wait(context.Background())')
+    patch(geo, 'for range ticker.C {',
+          'for range ticker.C {\n\t\t\tpowerhint.Wait(context.Background())')
 
 
 def patch_proxy_ip(patch):

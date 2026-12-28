@@ -17,6 +17,7 @@ import (
 	_ "cfa/native/capabilities/api"
 	"cfa/native/dnsevents"
 	_ "cfa/native/dnsevents/api"
+	"cfa/native/powerhint"
 	_ "cfa/native/proxyip/api"
 	"cfa/native/systemdns"
 	_ "cfa/native/tailscale"
@@ -43,8 +44,10 @@ func AndroidMihomoCLI_v1(argc C.int, argv **C.char, stdoutFD, stderrFD C.int) C.
 
 // Called by the CLI overlay after tool commands and home-directory selection.
 func startRuntimeServices(home string) func() {
+	stopPower := powerhint.Start()
 	stop, err := systemdns.Start(home)
 	if err != nil {
+		stopPower()
 		_, _ = os.Stderr.WriteString(err.Error() + "\n")
 		os.Exit(70)
 	}
@@ -52,5 +55,6 @@ func startRuntimeServices(home string) func() {
 	return func() {
 		dnsevents.StopCollection()
 		stop()
+		stopPower()
 	}
 }

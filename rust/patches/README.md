@@ -52,6 +52,8 @@ Keep this ordering when adding or renumbering patches.
   can set its MTU while retaining the Android queue capacities.
 - `0013-rule-provider-generation.patch` invalidates cached process lookup
   demand when a provider installs a new rule set, including nested rules.
+- `0014-background-timers.patch` lets the standalone Android CLI defer
+  periodic health checks and provider refreshes on a shared watch channel.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android

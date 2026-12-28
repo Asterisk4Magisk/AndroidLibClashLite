@@ -279,6 +279,17 @@ Network changes invalidate DNS caches and pooled DNS connections. An empty
 snapshot fails system resolution without falling back to public DNS servers.
 Helper failure stops the CLI with status 70; CLI exit also stops its helper.
 
+## ROOT sleep support
+
+The standalone ROOT CLI accepts the [same sleep hints](../go/README.md#root-sleep-support)
+as Mihomo. Meow defers AutoSwitch rounds, periodic group and provider probes,
+and scheduled proxy and rule provider refreshes. On resume it drops missed
+periodic probes and lets the original provider timers run, even if a manual
+refresh ran during sleep. An interrupted AutoSwitch scan discards its selection decision,
+including while waiting for configuration locks. Initial provider loading, non-lazy
+group initialization, member changes, manual probes, forwarding and keepalives
+remain independent. Losing the optional stream resumes the normal schedule.
+
 ## Auto-switch
 
 `asterisk-auto-switch` is implemented for both embedded JNI and standalone CLI.

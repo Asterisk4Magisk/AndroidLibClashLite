@@ -54,8 +54,10 @@ def prepare(source=None, root=None):
     archive.unlink()
     env = os.environ.copy()
     env['GIT_CEILING_DIRECTORIES'] = str(generated.parent.resolve())
+    # Match LF patches against upstream files committed with CRLF, including meow-common/src/lib.rs.
     for patch in patches:
-        command = ['git', 'apply', '--unsafe-paths', '--directory=' + destination.as_posix()]
+        command = ['git', '-c', 'core.autocrlf=input', 'apply', '--unsafe-paths',
+                   '--directory=' + destination.as_posix()]
         subprocess.run([*command, '--check', str(patch)], cwd=generated, env=env, check=True)
         subprocess.run([*command, str(patch)], cwd=generated, env=env, check=True)
     stamp.write_text(digest.hexdigest())

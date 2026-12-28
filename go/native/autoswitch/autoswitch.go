@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"cfa/native/autoswitch/option"
+	"cfa/native/powerhint"
 
 	"github.com/dlclark/regexp2"
 
@@ -337,6 +338,9 @@ type checker struct {
 	// checkedAt holds each group's previous check; traffic newer than it proves health.
 	checkedAt map[string]time.Time
 	startedAt time.Time
+	// A round that crosses an idle transition must not replace a selection
+	// using stale results, even if the device is already awake again.
+	changed <-chan struct{}
 }
 
 func (c *checker) run(ctx context.Context) {
@@ -350,6 +354,9 @@ func (c *checker) run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
+		if !powerhint.Wait(ctx) {
+			return
+		}
 		c.engine.setPhase(PhaseChecking, 0)
 		c.round(ctx)
 		if ctx.Err() != nil {
@@ -362,14 +369,28 @@ func (c *checker) run(ctx context.Context) {
 }
 
 func (c *checker) round(ctx context.Context) {
+	deferred, changed := powerhint.State()
+	if deferred {
+		return
+	}
+	c.changed = changed
 	for _, group := range c.settings.Groups {
-		if ctx.Err() != nil {
+		if interrupted(ctx, changed) {
 			return
 		}
 		// A restored node has just passed its check; the group needs no second probe.
-		if !c.checkRestore(ctx, group) {
+		if !c.checkRestore(ctx, group) && !interrupted(ctx, changed) {
 			c.checkGroup(ctx, group)
 		}
+	}
+}
+
+func interrupted(ctx context.Context, changed <-chan struct{}) bool {
+	select {
+	case <-changed:
+		return true
+	default:
+		return ctx.Err() != nil
 	}
 }
 
@@ -403,7 +424,7 @@ func (c *checker) checkGroup(ctx context.Context, name string) {
 
 	c.engine.setProgress(Progress{Group: name, Stage: StageCurrent, Total: 1})
 	delay, ok := c.test(ctx, proxy)
-	if ctx.Err() != nil {
+	if interrupted(ctx, c.changed) {
 		return
 	}
 	if ok {
@@ -435,7 +456,7 @@ func (c *checker) checkGroup(ctx context.Context, name string) {
 	}
 
 	replacement, replacementDelay, summary := c.findReplacement(ctx, name, selector, selected)
-	if ctx.Err() != nil {
+	if interrupted(ctx, c.changed) {
 		return
 	}
 	if replacement == "" {
@@ -503,7 +524,7 @@ func (c *checker) checkRestore(ctx context.Context, name string) bool {
 	}
 	c.engine.setProgress(Progress{Group: name, Stage: StageRestore, Total: 1})
 	delay, ok := c.test(ctx, proxy)
-	if ctx.Err() != nil {
+	if interrupted(ctx, c.changed) {
 		return false
 	}
 	if !ok {
@@ -562,7 +583,7 @@ func (c *checker) findReplacement(ctx context.Context, group string, selector *o
 		}
 		c.engine.setProgress(Progress{Group: group, Stage: tier.stage, Total: len(tier.proxies)})
 		best, delay, tested, available := c.testAll(ctx, tier.proxies)
-		if ctx.Err() != nil {
+		if interrupted(ctx, c.changed) {
 			return "", 0, summary
 		}
 		summary.Tested += tested
@@ -594,6 +615,7 @@ func (c *checker) testAll(ctx context.Context, proxies []C.Proxy) (string, uint1
 	)
 	stop := make(chan struct{})
 	jobs := make(chan C.Proxy)
+	changed := c.changed
 	for range min(c.settings.Concurrency, len(proxies)) {
 		wg.Add(1)
 		go func() {
@@ -602,7 +624,7 @@ func (c *checker) testAll(ctx context.Context, proxies []C.Proxy) (string, uint1
 				mu.Lock()
 				done := accepted
 				mu.Unlock()
-				if done || ctx.Err() != nil {
+				if done || interrupted(ctx, changed) {
 					return
 				}
 				delay, ok := c.test(ctx, proxy)
@@ -630,6 +652,9 @@ dispatch:
 	for _, proxy := range proxies {
 		select {
 		case <-ctx.Done():
+			break dispatch
+		case <-changed:
+			// Drain in-flight probes. Cancelling them would record false timeouts.
 			break dispatch
 		case <-stop:
 			break dispatch

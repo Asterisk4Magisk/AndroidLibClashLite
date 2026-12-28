@@ -4,6 +4,53 @@
 use anyhow::{bail, Context, Result};
 use std::{ffi::CStr, path::PathBuf};
 
+// The standalone CLI owns this optional socket for its lifetime. Adopt it before
+// starting the runtime and the system DNS child. JNI never reads the environment.
+#[cfg(target_os = "android")]
+fn start_power_watch() {
+    use std::io::Read;
+    use std::os::{fd::FromRawFd, unix::net::UnixStream};
+    use tokio::{io::AsyncReadExt, time::Instant};
+
+    let Ok(raw) = std::env::var("ASTERISK_POWER_FD") else {
+        return;
+    };
+    std::env::remove_var("ASTERISK_POWER_FD");
+    let Ok(fd) = raw.parse::<i32>() else { return };
+    if fd < 3
+        || unsafe { libc::geteuid() != 0 || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 }
+    {
+        return;
+    }
+    // The supervisor transferred this descriptor exclusively to the ROOT CLI.
+    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    // The supervisor queues its current state before exec. Never wait for it.
+    let mut initial = [0];
+    let deferred = matches!(stream.read(&mut initial), Ok(1)) && initial[0] == 1;
+    let (sender, state) = tokio::sync::watch::channel((!deferred).then(Instant::now));
+    if meow_common::POWER_WATCH.set(state).is_err() {
+        return;
+    }
+    crate::get_runtime().spawn(async move {
+        if let Ok(mut stream) = tokio::net::UnixStream::from_std(stream) {
+            // Every transition invalidates an in-flight AutoSwitch scan.
+            while let Ok(value @ 0..=1) = stream.read_u8().await {
+                let active = value == 0;
+                if sender.borrow().is_some() != active {
+                    sender.send_replace(active.then(Instant::now));
+                }
+            }
+        }
+        // A lost supervisor must never strand the automatic schedulers.
+        if sender.borrow().is_none() {
+            sender.send_replace(Some(Instant::now()));
+        }
+    });
+}
+
 fn run(args: Vec<String>) -> Result<i32> {
     let _operation = crate::engine::OPERATION.lock();
     let mut home = std::env::current_dir()?;
@@ -50,6 +97,8 @@ fn run(args: Vec<String>) -> Result<i32> {
         println!("Configuration test passed");
         return Ok(0);
     }
+    #[cfg(target_os = "android")]
+    start_power_watch();
     // Install signal listeners before startup can expose listeners or a ready API.
     let wait = crate::get_runtime().block_on(async {
         #[cfg(unix)]

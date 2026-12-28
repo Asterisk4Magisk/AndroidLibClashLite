@@ -30,6 +30,7 @@ pub(super) struct Checker {
     started_at: i64,
     generation: Option<Arc<RouteTable>>,
     background: JoinSet<()>,
+    power: Option<meow_common::PowerWatch>,
 }
 
 impl Checker {
@@ -52,11 +53,18 @@ impl Checker {
             started_at: super::now(),
             generation: None,
             background: JoinSet::new(),
+            power: meow_common::POWER_WATCH.get().cloned(),
         }
     }
 
     pub(super) async fn run(mut self) {
         loop {
+            if let Some(power) = &mut self.power {
+                // wait_for marks the active state seen for this round.
+                if power.wait_for(Option::is_some).await.is_err() {
+                    self.power = None;
+                }
+            }
             while self.background.try_join_next().is_some() {}
             self.service.phase("checking", 0);
             self.round().await;
@@ -64,6 +72,14 @@ impl Checker {
                 .phase("waiting", super::now() + self.settings.interval * 1000);
             tokio::time::sleep(Duration::from_secs(self.settings.interval as u64)).await;
         }
+    }
+
+    // A sleep transition invalidates the round even if the next maintenance
+    // window opens before a slow probe returns. Leave in-flight probes alone.
+    fn interrupted(&self) -> bool {
+        self.power
+            .as_ref()
+            .is_some_and(|state| state.borrow().has_changed())
     }
 
     pub(super) async fn round(&mut self) {
@@ -79,7 +95,10 @@ impl Checker {
         }
         self.generation = Some(generation);
         for group in self.settings.groups.clone() {
-            if !self.check_restore(&group).await {
+            if self.interrupted() {
+                return;
+            }
+            if !self.check_restore(&group).await && !self.interrupted() {
                 self.check_group(&group).await;
             }
         }
@@ -140,7 +159,11 @@ impl Checker {
             return;
         }
         self.service.progress(name, "current", 1);
-        if let Some(delay) = self.probe(&proxy).await {
+        let result = self.probe(&proxy).await;
+        if self.interrupted() {
+            return;
+        }
+        if let Some(delay) = result {
             self.failures.remove(name);
             self.service.group(GroupStatus {
                 name: name.into(),
@@ -185,6 +208,9 @@ impl Checker {
             return;
         }
         let (replacement, mut summary) = self.replacement(name, &group, &selected, route).await;
+        if self.interrupted() {
+            return;
+        }
         let Some((replacement, delay)) = replacement else {
             failure.backoff = (failure.backoff * 2).clamp(1, 8);
             failure.skip = failure.backoff;
@@ -195,8 +221,11 @@ impl Checker {
             self.service.record(summary);
             return;
         };
+        let Some(switched) = self.select(name, &group, &selected, &replacement).await else {
+            return;
+        };
         self.failures.remove(name);
-        if !self.select(name, &group, &selected, &replacement).await {
+        if !switched {
             self.service.record(Event {
                 group: name.into(),
                 kind: "selection-changed",
@@ -262,6 +291,9 @@ impl Checker {
         };
         self.service.progress(name, "restore", 1);
         let result = self.probe(&proxy).await;
+        if self.interrupted() {
+            return false;
+        }
         restore.successes = if result.is_some() {
             restore.successes + 1
         } else {
@@ -275,11 +307,14 @@ impl Checker {
                 .insert(name.into(), restore);
             return false;
         }
-        self.service.state.lock().restores.remove(name);
-        if !self
+        let Some(switched) = self
             .select(name, &group, &restore.target, &restore.origin)
             .await
-        {
+        else {
+            return false;
+        };
+        self.service.state.lock().restores.remove(name);
+        if !switched {
             self.service.record(Event {
                 group: name.into(),
                 kind: "selection-changed",
@@ -309,31 +344,35 @@ impl Checker {
         true
     }
 
+    // None leaves failure and restore history intact for the next active round.
     async fn select(
         &self,
         name: &str,
         original_group: &Arc<dyn Proxy>,
         from: &str,
         to: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let _mutation = self.service.mutations.lock().await;
         let _configuration = meow_api::routes::CONFIG_MUTATION.lock().await;
+        if self.interrupted() {
+            return None;
+        }
         let route = self.service.tunnel.route_snapshot();
         let Some(group) = selector(&route, name) else {
-            return false;
+            return Some(false);
         };
         if !Arc::ptr_eq(&group, original_group) || group.current().as_deref() != Some(from) {
-            return false;
+            return Some(false);
         }
         let Some(selection) = group.selection() else {
-            return false;
+            return Some(false);
         };
         // meow's Selector writes through its SelectorStore when selection succeeds.
         if selection.set(to).await.is_err() {
-            return false;
+            return Some(false);
         }
         close_connections_through(&self.service.tunnel, name);
-        true
+        Some(true)
     }
 
     async fn replacement(
@@ -361,6 +400,9 @@ impl Checker {
         }
         let mut summary = Event::default();
         for (stage, proxies) in [("preferred", preferred), ("all", others)] {
+            if self.interrupted() {
+                break;
+            }
             if proxies.is_empty() {
                 continue;
             }
@@ -401,11 +443,17 @@ impl Checker {
         let mut pending = proxies.into_iter();
         let mut jobs = JoinSet::new();
         for proxy in pending.by_ref().take(self.settings.concurrency as usize) {
+            if self.interrupted() {
+                break;
+            }
             self.spawn_probe(&mut jobs, proxy, route.clone());
         }
         let (mut best, mut tested, mut available): (Option<(String, u16)>, usize, usize) =
             (None, 0, 0);
         while let Some(result) = jobs.join_next().await {
+            if self.interrupted() {
+                continue;
+            }
             let Ok((name, delay)) = result else {
                 continue;
             };
