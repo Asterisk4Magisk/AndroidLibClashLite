@@ -43,7 +43,7 @@ in `rust/.upstream/`. Before invoking Cargo directly, run
 | Geodata | GeoIP uses MMDB. GeoSite accepts DAT or MRS. |
 | DNS | `system` uses physical network DNS. Network changes invalidate cached replies and pooled connections. |
 | Delay tests | HEAD probes accept any HTTP status by default. Set `expected-status: 200-299` to require success. |
-| ECH | DNS-backed ECH resolves on first use. Failed lookups abort the dial and can be retried. |
+| ECH | TLS nodes resolve DNS-backed ECH on first use and retry failed lookups on the next dial. Shadowsocks plugins resolve it during loading. |
 | Auto-switch | Uses the [shared settings](../go/README.md#auto-switch) with `fancy-regex` filters. `POST /api/config/save` preserves configured settings and excludes temporary overrides. |
 
 ## ROOT TPROXY

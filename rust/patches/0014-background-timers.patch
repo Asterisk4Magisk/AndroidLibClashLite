@@ -1,11 +1,11 @@
 diff --git a/crates/meow-common/src/lib.rs b/crates/meow-common/src/lib.rs
+index 3b26efb..3569251 100644
 --- a/crates/meow-common/src/lib.rs
 +++ b/crates/meow-common/src/lib.rs
-@@ -18,6 +18,36 @@
- /// Deliberately the Unix epoch, not mihomo's `"0001-01-01T00:00:00Z"`
+@@ -19,6 +19,36 @@ pub const MAX_DURATION_SECS: u64 = 10 * 365 * 24 * 60 * 60;
  /// (Go's zero `time.Time`) — see the compat doc.
  pub const EPOCH_RFC3339: &str = "1970-01-01T00:00:00Z";
-+
+
 +/// None defers optional work. A resume instant distinguishes a missed probe
 +/// from a fresh tick even when a task did not run during sleep.
 +pub type PowerWatch = tokio::sync::watch::Receiver<Option<tokio::time::Instant>>;
@@ -35,13 +35,15 @@ diff --git a/crates/meow-common/src/lib.rs b/crates/meow-common/src/lib.rs
 +        ticker.reset();
 +    }
 +}
- 
++
  pub mod acl;
  pub mod adapter;
+ pub mod adapter_type;
 diff --git a/crates/meow-config/src/proxy_provider_refresh.rs b/crates/meow-config/src/proxy_provider_refresh.rs
+index e778b85..e45cf98 100644
 --- a/crates/meow-config/src/proxy_provider_refresh.rs
 +++ b/crates/meow-config/src/proxy_provider_refresh.rs
-@@ -285,7 +285,7 @@
+@@ -285,7 +285,7 @@ async fn refresh_loop(
      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
      ticker.tick().await; // skip the immediate first tick
      loop {
@@ -50,7 +52,7 @@ diff --git a/crates/meow-config/src/proxy_provider_refresh.rs b/crates/meow-conf
          // Weak like the rule-provider loop: a supervisor that outlives its
          // embedder's registry must not pin the map (and transitively a
          // provider's whole slot + dialer registry) forever — the task exits
-@@ -339,7 +339,7 @@
+@@ -339,7 +339,7 @@ async fn health_check_loop(
          drop(registry);
          let Some(provider) = provider else {
              debug!(provider = %name, "proxy-provider gone; health-check task idle until reconcile aborts it");
@@ -59,7 +61,7 @@ diff --git a/crates/meow-config/src/proxy_provider_refresh.rs b/crates/meow-conf
              continue;
          };
          // `health_check` is fixed at provider build — once absent it can
-@@ -357,7 +357,7 @@
+@@ -357,7 +357,7 @@ async fn health_check_loop(
              biased;
              _ = provider.members_changed().notified() => {}
              _ = std::future::ready(()), if startup => {}
@@ -69,9 +71,10 @@ diff --git a/crates/meow-config/src/proxy_provider_refresh.rs b/crates/meow-conf
                      continue;
                  }
 diff --git a/crates/meow-config/src/rule_provider_refresh.rs b/crates/meow-config/src/rule_provider_refresh.rs
+index 3bcd943..cf23f39 100644
 --- a/crates/meow-config/src/rule_provider_refresh.rs
 +++ b/crates/meow-config/src/rule_provider_refresh.rs
-@@ -188,7 +188,7 @@
+@@ -188,7 +188,7 @@ async fn refresh_loop(
      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
      ticker.tick().await; // skip the immediate first tick
      loop {
@@ -81,22 +84,35 @@ diff --git a/crates/meow-config/src/rule_provider_refresh.rs b/crates/meow-confi
          // embedder's registry must not pin the map (and transitively a
          // proxy-registry generation via `FetchContext`) forever — the
 diff --git a/crates/meow-tunnel/src/health_check.rs b/crates/meow-tunnel/src/health_check.rs
+index a9fc883..de77cb6 100644
 --- a/crates/meow-tunnel/src/health_check.rs
 +++ b/crates/meow-tunnel/src/health_check.rs
-@@ -97,8 +97,15 @@
-         ticker.tick().await;
-     }
- 
+@@ -298,6 +298,8 @@ async fn run_health_check_loop_with_wakes(
+         now
+     };
+
 +    // Keep the initial non-lazy selection check independent of periodic work.
 +    let mut initial = !spec.lazy;
      loop {
--        ticker.tick().await;
-+        if initial {
-+            initial = false;
-+            ticker.tick().await;
-+        } else {
-+            meow_common::background_probe(&mut ticker).await;
-+        }
- 
-         // Weak capture: a tunnel that no external handle pins means the
-         // embedder dropped it — stop probing instead of keeping
+         let wake_reason = loop {
+             // Mark the current proxies epoch seen *before* reading `group_wake`
+@@ -347,7 +349,18 @@ async fn run_health_check_loop_with_wakes(
+             )
+             .await
+             {
+-                WaitEvent::Deadline => break WakeReason::Scheduled,
++                WaitEvent::Deadline => {
++                    if !initial
++                        && meow_common::POWER_WATCH.get().is_some_and(|power| {
++                            power.borrow().is_none_or(|resumed| next_deadline < resumed)
++                        })
++                    {
++                        next_deadline = deadline_after(tokio::time::Instant::now(), interval);
++                        continue;
++                    }
++                    initial = false;
++                    break WakeReason::Scheduled;
++                }
+                 WaitEvent::ParentWake => break WakeReason::ChildRecovered,
+                 WaitEvent::GroupWake => {
+                     let now = tokio::time::Instant::now();

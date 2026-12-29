@@ -43,9 +43,9 @@ Keep this ordering when adding or renumbering patches.
   reserved by the upstream relay.
 - `0010-mihomo-delay-probes.patch` uses HEAD for both delay modes and applies
   Mihomo's default status policy to group, provider and API probes.
-- `0011-lazy-ech-dns.patch` defers DNS-backed ECH to the first TLS connection
-  and shares a validated result across dials of the same node. Failed lookups
-  remain retryable and never permit a cleartext ClientHello.
+- `0011-lazy-ech-dns.patch` defers top-level ECH lookups to the first TLS
+  connection and shares validated results across dials. Shadowsocks plugins
+  use upstream pre-resolution.
 - `0012-lwip-tun-mtu.patch` exposes the existing lwIP constructor so the VPN
   can set its MTU while retaining the Android queue capacities.
 - `0013-rule-provider-generation.patch` invalidates cached process lookup

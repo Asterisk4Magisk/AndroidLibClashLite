@@ -1,8 +1,8 @@
 diff --git a/crates/meow-config/src/ech_dns.rs b/crates/meow-config/src/ech_dns.rs
-index 84dd9e3..c745518 100644
+index 85d84b3..e97395c 100644
 --- a/crates/meow-config/src/ech_dns.rs
 +++ b/crates/meow-config/src/ech_dns.rs
-@@ -65,6 +65,9 @@ pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
+@@ -67,6 +67,9 @@ pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
  /// well-known public resolvers so ECH lookups still succeed in unconfigured
  /// environments.
  async fn system_nameservers() -> Vec<SocketAddr> {
@@ -13,7 +13,7 @@ index 84dd9e3..c745518 100644
      if out.is_empty() {
          // Fallback: well-known public resolvers.
 diff --git a/crates/meow-dns/src/cache.rs b/crates/meow-dns/src/cache.rs
-index 7352ccf..4b87d08 100644
+index 59cc505..70faf88 100644
 --- a/crates/meow-dns/src/cache.rs
 +++ b/crates/meow-dns/src/cache.rs
 @@ -271,6 +271,7 @@ const SHARDS: usize = 16;
@@ -60,10 +60,10 @@ index 7352ccf..4b87d08 100644
          let mut reverse = shard.lock();
          let now = Instant::now();
 diff --git a/crates/meow-dns/src/client.rs b/crates/meow-dns/src/client.rs
-index 7dbe006..5fbbbf5 100644
+index c1d046f..037cfe8 100644
 --- a/crates/meow-dns/src/client.rs
 +++ b/crates/meow-dns/src/client.rs
-@@ -2288,10 +2288,18 @@ impl DnsClient {
+@@ -2376,10 +2376,18 @@ impl DnsClient {
                      "system nameservers use the system network and cannot be proxied",
                  ));
              }
@@ -81,10 +81,10 @@ index 7dbe006..5fbbbf5 100644
 +            }
 +            return result;
          }
-         if let Some(proxy) = self.proxy.as_ref() {
-             if let Transport::Udp { addr } = &self.transport {
+         #[cfg(feature = "tailscale")]
+         if let Transport::Tailscale { node } = &self.transport {
 diff --git a/crates/meow-dns/src/lib.rs b/crates/meow-dns/src/lib.rs
-index 35c5450..b1330df 100644
+index bef1445..c9513b0 100644
 --- a/crates/meow-dns/src/lib.rs
 +++ b/crates/meow-dns/src/lib.rs
 @@ -46,6 +46,8 @@ pub use server::{
@@ -98,10 +98,10 @@ index 35c5450..b1330df 100644
  pub use system_hosts::SystemHosts;
  pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
 diff --git a/crates/meow-dns/src/resolver.rs b/crates/meow-dns/src/resolver.rs
-index 2870305..b5b3c7a 100644
+index 2420be4..9eda827 100644
 --- a/crates/meow-dns/src/resolver.rs
 +++ b/crates/meow-dns/src/resolver.rs
-@@ -599,6 +599,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
+@@ -674,6 +674,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
  /// fall back to well-known public resolvers so bootstrap still succeeds in an
  /// unconfigured environment. This mirrors mihomo's behaviour.
  async fn system_nameservers() -> Vec<SocketAddr> {

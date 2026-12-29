@@ -1,17 +1,12 @@
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index ba39ed8..b5fc861 100644
+index b4d85e4..1bc42c4 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
-@@ -4728,72 +4728,48 @@ fn build_proxy_layer(
+@@ -3744,60 +3744,48 @@ fn build_proxy_layer(
          ));
      }
 
--    // Auto-create GLOBAL selector if not defined by user (mihomo compatibility).
--    // clash-nyanpasu and other frontends depend on GLOBAL to build proxy tree.
--    // Keep the complete sorted list they expect, but put the config's primary
--    // outbound first: SelectorGroup uses its first member when no choice has
--    // been stored, and sorting every registry key previously made global mode
--    // default to DIRECT or an alphabetically-first quota/expiry pseudo-node.
+-    // Auto-create `GLOBAL` with the primary outbound first so global mode doesn't default to `DIRECT`.
 +    // Match mihomo's GLOBAL member order: built-ins, declared leaves, then
 +    // declared groups. Resolve names after construction so forward references
 +    // and dependency build order cannot change the frontend's group order.
@@ -19,11 +14,7 @@ index ba39ed8..b5fc861 100644
      if !had_global {
 -        let mut all_proxy_names: Vec<String> = proxies
 -            .iter()
--            // Upstream seeds the GLOBAL member provider from `proxyList` —
--            // DIRECT, REJECT, user leaves and groups — so RejectDrop and
--            // Compatible never appear as members (COMPATIBLE is only the
--            // default selection), and the Pass/PassRule types are filtered
--            // as match-loop signals (config.go ~line 967).
+-            // Exclude `RejectDrop`/`Compatible`/`Pass`/`PassRule` from `GLOBAL` members (matching mihomo).
 -            .filter(|(_, p)| {
 +        let mut seen = std::collections::HashSet::new();
 +        let all_proxies = ["DIRECT", "REJECT"]
@@ -53,10 +44,7 @@ index ba39ed8..b5fc861 100644
              .collect();
 -        all_proxy_names.sort();
 -        let primary = primary_global_target(raw, &proxies).map(str::to_string);
--        // The member at index 0 is the selector's default pick: the
--        // primary when it resolves, else the first non-control member —
--        // a sorted-first rematch or dns leaf answers no ordinary flow
--        // and can never be a dialable default (issue #974 review).
+-        // Default pick (`index 0`) must be a dialable outbound, never a `Rematch`/`Dns` leaf.
 -        let default_position = match primary.as_deref() {
 -            Some(primary) => all_proxy_names.iter().position(|name| name == primary),
 -            None => all_proxy_names.iter().position(|name| {
@@ -104,13 +92,13 @@ index ba39ed8..b5fc861 100644
 +            "Auto-created GLOBAL selector with all proxies"
 +        );
      }
-     // Whether `GLOBAL` is the auto-created all-registry selector or a declared
-     // group changes what a `dialer-proxy: GLOBAL` edge can reach.
+     let global_auto_created = !had_global && proxies.contains_key("GLOBAL");
+
 diff --git a/crates/meow-config/tests/config_persistence_test.rs b/crates/meow-config/tests/config_persistence_test.rs
-index b339b59..bd7d408 100644
+index 6f4e6e4..aca44ee 100644
 --- a/crates/meow-config/tests/config_persistence_test.rs
 +++ b/crates/meow-config/tests/config_persistence_test.rs
-@@ -350,12 +350,17 @@ rules:
+@@ -367,12 +367,17 @@ rules:
 
      assert_eq!(global.current().as_deref(), Some("Proxies"));
      let members = global.members().expect("GLOBAL selector members");

@@ -29,6 +29,7 @@ pub fn supported(spec: &ListenerSpec) -> Option<&'static str> {
         ListenerSpec::Tun(_) => Some("named TUN inbound"),
         ListenerSpec::Anytls(_) => Some("AnyTLS inbound"),
         ListenerSpec::Vless(_) => Some("VLESS inbound"),
+        ListenerSpec::Tailscale(_) => Some("Tailscale inbound"),
     }
 }
 
@@ -61,7 +62,7 @@ pub async fn start(
             vec![ip]
         };
         for ip in addresses {
-            let socket = transparent_tcp(SocketAddr::new(ip, listener.port))?;
+            let socket = meow_listener::tproxy::bind_tcp(SocketAddr::new(ip, listener.port), true)?;
             let bound = socket.local_addr()?;
             listener.port = bound.port();
             let server = meow_listener::TProxyListener::new(
@@ -110,40 +111,4 @@ pub async fn start(
         }
     });
     Ok(())
-}
-
-#[cfg(target_os = "android")]
-fn transparent_tcp(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
-    use std::os::fd::AsRawFd;
-    let socket = if addr.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()?
-    } else {
-        tokio::net::TcpSocket::new_v6()?
-    };
-    socket.set_reuseaddr(true)?;
-    let option = |level, name| -> std::io::Result<()> {
-        let one: libc::c_int = 1;
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                level,
-                name,
-                (&one as *const libc::c_int).cast(),
-                std::mem::size_of_val(&one) as _,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    };
-    if addr.is_ipv4() {
-        option(libc::SOL_IP, 19)?;
-    } else {
-        option(libc::SOL_IPV6, libc::IPV6_V6ONLY)?;
-        option(libc::SOL_IPV6, 75)?;
-    }
-    socket.bind(addr)?;
-    Ok(socket.listen(1024)?)
 }

@@ -228,8 +228,9 @@ async fn start_config(
     tunnel.set_connection_notes(config.general.connection_notes);
     tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
     tunnel.spawn_background_tasks();
-    tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
+    tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs_with_default(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        config.general.health_check_lazy,
     ));
     let providers = Arc::new(
         config
@@ -253,6 +254,7 @@ async fn start_config(
             .bind()
             .await
             .map_err(|e| anyhow::anyhow!("DNS bind: {e}"))?;
+        let shutdown = bound.shutdown_handle();
         let socket = bound.socket_weak();
         let task = tokio::spawn(async move {
             if let Err(e) = bound.run().await {
@@ -264,6 +266,7 @@ async fn start_config(
             task,
             resolver_slot,
             socket: Some(socket),
+            shutdown: Some(shutdown),
         });
     }
     let sniffer = Arc::new(SnifferRuntime::new(config.sniffer));
