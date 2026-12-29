@@ -220,32 +220,20 @@ func (m *Metadata) SourceValid() bool {''')
         replacement.parent.mkdir(parents=True, exist_ok=True)
         replacement.write_text(text, encoding='utf-8')
         replacements[str(original)] = str(replacement)
-    # The cache singleton is private; reset it from inside its own package so
-    # the compiler checks the state this depends on.
-    cache_reset = core / 'component/profile/cachefile/asterisk_reset.go'
-    if cache_reset.exists():
-        raise ValueError(f'Upstream changed: {cache_reset.name} now exists')
-    replacement = work / 'overlay' / cache_reset.relative_to(core)
-    replacement.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(repo / 'native/profilecache/cachefile_reset.go.txt', replacement)
-    replacements[str(cache_reset)] = str(replacement)
-    tailscale = core / 'adapter/outbound/asterisk_tailscale.go'
-    if tailscale.exists():
-        raise ValueError(f'Upstream changed: {tailscale.name} now exists')
-    replacement = work / 'overlay' / tailscale.relative_to(core)
-    replacement.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(repo / 'native/tailscale/outbound.go.txt', replacement)
-    replacements[str(tailscale)] = str(replacement)
-    flow_inbound = core / 'listener/socks/asterisk_flow.go'
-    replacement = work / 'overlay/listener/socks/asterisk_flow.go'
-    replacement.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(repo / 'native/flowmeta/mihomo.go.txt', replacement)
-    replacements[str(flow_inbound)] = str(replacement)
-    for filename in ('asterisk_flow.go', 'asterisk_flow_android.go'):
-        target = core / 'component/process' / filename
-        replacement = work / 'overlay/component/process' / filename
+    # Compile helpers in their owning packages without rewriting upstream bodies.
+    for relative, template in {
+        'component/profile/cachefile/asterisk_reset.go': 'profilecache/cachefile_reset.go.txt',
+        'adapter/outbound/asterisk_tailscale.go': 'tailscale/outbound.go.txt',
+        'listener/socks/asterisk_flow.go': 'flowmeta/mihomo.go.txt',
+        'component/process/asterisk_flow.go': 'flowmeta/asterisk_flow.go.txt',
+        'component/process/asterisk_flow_android.go': 'flowmeta/asterisk_flow_android.go.txt',
+    }.items():
+        target = core / relative
+        if target.exists():
+            raise ValueError(f'Upstream changed: {relative} now exists')
+        replacement = work / 'overlay' / relative
         replacement.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(repo / 'native/flowmeta' / (filename + '.txt'), replacement)
+        shutil.copyfile(repo / 'native' / template, replacement)
         replacements[str(target)] = str(replacement)
     overlay = work / 'overlay.json'
     overlay.write_text(json.dumps({'Replace': replacements}), encoding='utf-8')
