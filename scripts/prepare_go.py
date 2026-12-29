@@ -266,8 +266,10 @@ def patch_background_tasks(patch):
           '\tdefer ticker.Stop()\n\tfor powerhint.NextCheck(ticker.C, hc.ctx.Done()) {')
     patch(health, '\n\t\tcase <-hc.ctx.Done():\n\t\t\tticker.Stop()\n\t\t\treturn\n\t\t}', '')
 
-    # Gate due work only. Upstream owns the timers and retry backoff.
-    patch(fetcher, 'if forceUpdate {', 'if forceUpdate && powerhint.Wait(f.ctx) {')
+    # A forced refresh already covers the expired timer. Let upstream shorten
+    # the next interval on failure using its normal retry backoff.
+    patch(fetcher, 'if forceUpdate {',
+          'if forceUpdate && powerhint.Wait(f.ctx) {\n\t\tinitialInterval = f.interval')
     patch(fetcher, 'case <-timer.C:',
           'case <-timer.C:\n\t\t\tif !powerhint.Wait(f.ctx) { return }')
     patch(geo, 'if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {',
