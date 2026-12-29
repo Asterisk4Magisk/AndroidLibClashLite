@@ -56,6 +56,7 @@ fn run(args: Vec<String>) -> Result<i32> {
     let mut home = std::env::current_dir()?;
     let mut config = PathBuf::from("config.yaml");
     let mut test = false;
+    let mut prepare = false;
     let mut base = None;
     let mut args = args.into_iter().skip(1);
     while let Some(arg) = args.next() {
@@ -78,6 +79,10 @@ fn run(args: Vec<String>) -> Result<i32> {
                 base = Some(args.next().context("-b requires a directory")?)
             }
             "-t" | "--test" => test = true,
+            "--prepare-providers" => {
+                home = PathBuf::from(args.next().context("missing provider directory")?);
+                prepare = true;
+            }
             _ => bail!("unsupported meow Android argument: {arg}"),
         }
     }
@@ -91,6 +96,10 @@ fn run(args: Vec<String>) -> Result<i32> {
         crate::profile::set_keys(&keys);
     }
     let bytes = std::fs::read(&config).context("read config file")?;
+    if prepare {
+        crate::engine::prepare_providers(&home, &bytes)?;
+        return Ok(0);
+    }
     let home = home.to_string_lossy().to_string();
     if test {
         crate::engine::validate(&home, base.as_deref().unwrap_or(&home), &bytes)?;

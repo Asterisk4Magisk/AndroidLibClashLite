@@ -1,0 +1,74 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package dns
+
+import (
+	"context"
+	"sync/atomic"
+
+	"cfa/native/dnsevents"
+
+	D "github.com/miekg/dns"
+	"golang.org/x/exp/slices"
+)
+
+// The winning reply and its origin travel together through fallback and
+// singleflight. Each waiter attributes the result to its own observation.
+type dnsResult struct {
+	*D.Msg
+	origin *dnsevents.Origin
+}
+
+// DHCP and system resolvers use nested exchanges. Only their outer client
+// contributes an origin to the final response.
+func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (*D.Msg, bool, error) {
+	result, cache, err := batchExchangeWithOrigin(ctx, clients, m, false)
+	return result.Msg, cache, err
+}
+
+func exchangeDNS(ctx context.Context, client dnsClient, m *D.Msg, observe bool) (dnsResult, error) {
+	var origin *dnsevents.Origin
+	var egress *atomic.Pointer[dnsevents.Egress]
+	if observe && dnsevents.Enabled() {
+		var trackEgress bool
+		origin, trackEgress = describeDNSAttempt(client, m)
+		if trackEgress {
+			ctx, egress = dnsevents.TrackEgress(ctx)
+		}
+	}
+	msg, err := client.ExchangeContext(ctx, m)
+	if egress != nil {
+		if info := egress.Load(); info != nil {
+			origin.Egress = *info
+		}
+	}
+	return dnsResult{Msg: msg, origin: origin}, err
+}
+
+// DNS event attribution follows the actual wrapper path of the successful attempt.
+func describeDNSAttempt(c dnsClient, msg *D.Msg) (*dnsevents.Origin, bool) {
+	for {
+		if filter, ok := c.(clientWithDisableTypes); ok && slices.ContainsFunc(msg.Question, filter.inQuestion) {
+			return &dnsevents.Origin{Source: "local"}, false
+		}
+		wrapper, ok := c.(interface{ Unwrap() dnsClient })
+		if !ok {
+			break
+		}
+		c = wrapper.Unwrap()
+	}
+	switch c.(type) {
+	case rcodeClient:
+		return &dnsevents.Origin{Source: "local"}, false
+	case *systemClient, *dhcpClient, *easyTierDNSClient, *tailscaleDNSClient:
+		// These clients do not expose the winning endpoint.
+		return &dnsevents.Origin{Source: "upstream"}, false
+	case *dnsOverQUIC:
+		return &dnsevents.Origin{Source: "upstream", Upstream: c, UpstreamScheme: "quic"}, false
+	case *client:
+		return &dnsevents.Origin{Source: "upstream", Upstream: c}, true
+	default:
+		return &dnsevents.Origin{Source: "upstream", Upstream: c}, false
+	}
+}

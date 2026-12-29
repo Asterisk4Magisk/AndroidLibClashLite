@@ -6,10 +6,10 @@ package libclash
 import (
 	"cfa/native/capabilities"
 	_ "cfa/native/capabilities/api"
-	profile "cfa/native/config"
 	_ "cfa/native/dnsevents/api"
 	_ "cfa/native/proxyip/api"
 	_ "cfa/native/tailscale"
+	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/config"
 )
 
@@ -19,7 +19,7 @@ func Capabilities() string { return marshalJSON(capabilities.Snapshot()) }
 // DiagnoseConfig reports binding compatibility warnings, without building or
 // changing the running configuration. It does not replace full validation.
 func DiagnoseConfig(content []byte) (string, error) {
-	content, err := profile.DecryptBytes(content)
+	content, err := age.DecryptBytes(content)
 	if err != nil {
 		return "", err
 	}

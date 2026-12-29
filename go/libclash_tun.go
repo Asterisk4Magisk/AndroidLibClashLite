@@ -81,7 +81,7 @@ func (t *remoteTun) close() {
 // The caller must close its descriptor after this call, on success or failure.
 // congestionController accepts cubic, reno, bbr, bbr3, or an empty string for
 // the core default. It only takes effect with the mips stack.
-func StartTun(fd int32, stack, gateway, portal, dns, congestionController string, mtu int32, callback TunInterface) error {
+func StartTun(fd int32, stack, gateway, dns, congestionController string, mtu int32, callback TunInterface) error {
 	if mtu < 1280 || mtu > 65535 {
 		return errors.New("TUN MTU must be between 1280 and 65535")
 	}
@@ -96,7 +96,7 @@ func StartTun(fd int32, stack, gateway, portal, dns, congestionController string
 	}
 	remote := newRemoteTun(callback)
 	app.ApplyTunContext(remote.markSocket, remote.querySocketUid)
-	closer, err := tun.Start(int(fd), stack, gateway, portal, dns, congestionController, uint32(mtu))
+	closer, err := tun.Start(int(fd), stack, gateway, dns, congestionController, uint32(mtu))
 	if err != nil {
 		remote.close()
 		return err

@@ -1,0 +1,21 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package executor
+
+import (
+	"github.com/metacubex/mihomo/config"
+	"github.com/metacubex/mihomo/tunnel"
+)
+
+// PrepareProviderRouting is only used in a short-lived import child.
+func PrepareProviderRouting(cfg *config.Config) {
+	updateProxies(cfg.Proxies, cfg.Providers)
+	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	updateGeneral(cfg.General, false)
+	updateHosts(cfg.Hosts)
+	cfg.DNS.Listen = ""
+	updateDNS(cfg.DNS, cfg.General.IPv6)
+	tunnel.OnInnerLoading()
+	initInnerTcp()
+}

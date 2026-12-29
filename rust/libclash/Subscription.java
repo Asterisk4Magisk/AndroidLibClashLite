@@ -118,7 +118,7 @@ final class Subscription {
         Files.createDirectories(directory.toPath());
         File config = new File(directory, "config.yaml");
         byte[] bytes;
-        if (!options.optBoolean("force") && config.isFile())
+        if (url.isEmpty())
           bytes = Files.readAllBytes(config.toPath());
         else {
           status(
@@ -127,13 +127,22 @@ final class Subscription {
               -1,
               new URI(url).getHost() == null ? url : new URI(url).getHost());
           bytes = download(url, true);
+          synchronized (this) {
+            check();
+            Libclash.atomicWrite(config, bytes);
+          }
         }
         check();
-        if (new String(bytes, 0, Math.min(40, bytes.length), StandardCharsets.US_ASCII)
-            .startsWith("-----BEGIN AGE")) status("Decrypting", -1, -1);
+        String header = new String(bytes, 0, Math.min(40, bytes.length), StandardCharsets.US_ASCII);
+        if (header.startsWith("-----BEGIN AGE ENCRYPTED FILE-----")
+            || header.startsWith("age-encryption.org/v1")) {
+          status("Decrypting", -1, -1);
+          bytes = Libclash.decryptAge(bytes, options.optString("ageKey")).getBytes(StandardCharsets.UTF_8);
+        }
         status("Verifying", -1, -1);
-        JSONObject prepared = Libclash.prepare(directory.getAbsolutePath(), bytes);
-        JSONArray providers = prepared.getJSONArray("providers");
+        JSONObject prepared = Libclash.prepare(directory.getAbsolutePath(), bytes, "{}");
+        JSONArray providers =
+            options.optBoolean("prefetchProviders") ? prepared.getJSONArray("providers") : new JSONArray();
         for (int i = 0; i < providers.length(); i++) {
           check();
           JSONObject provider = providers.getJSONObject(i);
@@ -162,13 +171,6 @@ final class Subscription {
         }
         check();
         validate(prepared.getString("yaml"));
-        check();
-        // Retain the original encrypted profile, matching Go's fetch contract.
-        synchronized (this) {
-          check();
-          Libclash.atomicWrite(config, bytes);
-        }
-        status("Verifying", 65535, 65535);
       } catch (Exception e) {
         error = cancelled ? "context canceled" : e.getMessage();
         if (error == null) error = e.toString();

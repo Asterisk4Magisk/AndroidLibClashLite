@@ -18,8 +18,8 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
-func Start(fd int, stack, gateway, portal, dns, congestionController string, mtu uint32) (io.Closer, error) {
-	log.Debugln("TUN: fd = %d, stack = %s, gateway = %s, portal = %s, dns = %s, congestion-controller = %s", fd, stack, gateway, portal, dns, congestionController)
+func Start(fd int, stack, gateway, dns, congestionController string, mtu uint32) (io.Closer, error) {
+	log.Debugln("TUN: fd = %d, stack = %s, gateway = %s, dns = %s, congestion-controller = %s", fd, stack, gateway, dns, congestionController)
 	options, err := tunOptions(fd, stack, gateway, dns, congestionController, mtu)
 	if err != nil {
 		return nil, err

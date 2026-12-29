@@ -113,7 +113,7 @@ public final class CompatSmoke {
 
   static Done fetch(long id, File path, String url, String options) throws Exception {
     Done done = new Done();
-    Libclash.fetchAndValid(done, id, path.getAbsolutePath(), url, options);
+    Libclash.prepareProfile(done, id, path.getAbsolutePath(), url, options);
     return done;
   }
 
@@ -130,7 +130,7 @@ public final class CompatSmoke {
     AtomicInteger protects = new AtomicInteger();
     Libclash.notifyDnsChanged("10.0.2.3:53");
     Libclash.notifyInstalledAppsChanged("10123:test.package");
-    Libclash.startTunContext(
+    TunInterface callbacks =
         new TunInterface() {
           public void onTunFailure() {}
 
@@ -141,9 +141,9 @@ public final class CompatSmoke {
           public int querySocketUid(int protocol, String source, String target) {
             return 10123;
           }
-        });
-    Libclash.writeOverride(0, "{\"mode\":\"direct\"}");
-    Libclash.writeOverride(1, "{\"mode\":\"global\"}");
+        };
+    Libclash.startTunContext(callbacks);
+    Libclash.writeSessionOverride("{\"mode\":\"global\"}");
     File profile = new File(home, "live");
     Files.createDirectories(profile.toPath());
     int mixed;
@@ -174,9 +174,7 @@ public final class CompatSmoke {
     check(
         !new JSONObject(Libclash.capabilities()).getBoolean("listenerHotReload"),
         "capability boundary");
-    check(
-        new JSONObject(Libclash.queryTunnelState()).getString("mode").equals("global"),
-        "override precedence");
+    check(Libclash.queryMode().equals("global"), "session override");
     check(!new File(profile, "config.yaml").exists(), "loadFromBytes must preserve profile file");
     try (Socket client = new Socket("127.0.0.1", mixed)) {
       check(client.isConnected(), "listener created by load");
@@ -205,26 +203,9 @@ public final class CompatSmoke {
         "failed load keeps subtitle");
     ParcelFileDescriptor[] pair = ParcelFileDescriptor.createSocketPair();
     try {
-      Libclash.startTun(
-          pair[0].getFd(),
-          "mips",
-          "",
-          "",
-          "",
-          "bbr3",
-          1500,
-          new TunInterface() {
-            public void onTunFailure() {}
-
-            public void markSocket(int fd) {
-              protects.incrementAndGet();
-            }
-
-            public int querySocketUid(int protocol, String source, String target) {
-              return 10123;
-            }
-          });
+      Libclash.startTun(pair[0].getFd(), "mips", "", "", "bbr3", 1500, callbacks);
       Libclash.stopTun();
+      Libclash.startTunContext(callbacks);
     } finally {
       pair[0].close();
       pair[1].close();
@@ -232,31 +213,29 @@ public final class CompatSmoke {
     Done update = new Done();
     Libclash.updateProvider(update, "Proxy", "local");
     update.await(true);
-    Libclash.writeOverride(0, "{\"mode\":\"direct\"}");
-    check(
-        new JSONObject(Libclash.queryTunnelState()).getString("mode").equals("global"),
-        "persist must not override session mode");
-    Libclash.clearOverride(1);
-    check(
-        new JSONObject(Libclash.queryTunnelState()).getString("mode").equals("direct"),
-        "clearing session restores persist mode");
-    Libclash.clearOverride(0);
-    check(
-        new JSONObject(Libclash.queryTunnelState()).getString("mode").equals("rule"),
-        "clearing overrides restores profile mode");
-    NativeBridge.validate(home.getAbsolutePath(), profile.getAbsolutePath(), PROFILE);
-    check(NativeBridge.isRunning(), "validation preserved running core");
-    try (Socket client = new Socket("127.0.0.1", mixed)) {
-      check(client.isConnected(), "validation preserved listener");
-    }
+    Libclash.writeSessionOverride("{\"mode\":\"direct\"}");
+    check(Libclash.queryMode().equals("global"), "override waits for load");
+    Done reload = new Done();
+    Libclash.loadFromBytes(reload, profile.getAbsolutePath(), bytes);
+    reload.await(true);
+    check(Libclash.queryMode().equals("direct"), "load applies session mode");
+    Libclash.writeSessionOverride("{}");
+    Done clear = new Done();
+    Libclash.loadFromBytes(clear, profile.getAbsolutePath(), bytes);
+    clear.await(true);
+    check(Libclash.queryMode().equals("rule"), "empty override restores profile mode");
     check(Libclash.queryMemory() > 0, "RSS memory");
     check(Libclash.queryTrafficTotal().getUpload() >= 0, "traffic DTO");
-    check(Libclash.veritySecretKeys(""), "empty AGE key list");
-    check(!Libclash.veritySecretKeys("bad"), "AGE key validation");
+    check(Libclash.validateAgeKeys(""), "empty AGE key list");
+    check(!Libclash.validateAgeKeys("bad"), "AGE key validation");
     check(Libclash.decryptAge("plain", "").equals("plain"), "plain AGE pass-through");
     check(new JSONObject(Libclash.queryAutoSwitch()).has("settings"), "auto-switch preserved");
     Done local = fetch(1, new File(home, "local"), content.toURI().toString(), "{}");
     local.await(true);
+    check(Libclash.queryMode().equals("rule"), "validation preserved running core");
+    try (Socket client = new Socket("127.0.0.1", mixed)) {
+      check(client.isConnected(), "validation preserved listener");
+    }
     Done uri = fetch(2, new File(home, "content"), "content://smoke/profile", "{}");
     uri.await(true);
     try (Http server =
@@ -320,7 +299,7 @@ public final class CompatSmoke {
             })) {
       Done fetch = fetch(6, new File(home, "cancel"), slow.url(), "{}");
       check(entered.await(10, TimeUnit.SECONDS), "slow request started");
-      Libclash.cancelFetch(6);
+      Libclash.cancelProfilePreparation(6);
       fetch.await(false);
       check(fetch.error.equals("context canceled"), "cancel callback");
       release.countDown();
@@ -399,7 +378,7 @@ public final class CompatSmoke {
             })) {
       providerURL.set(server.url().replace("/profile", "/nodes"));
       File fetched = new File(home, "prefetch");
-      fetch(8, fetched, server.url(), "{\"hwid\":\"0123456789-test\"}").await(true);
+      fetch(8, fetched, server.url(), "{\"prefetchProviders\":true}").await(true);
       check(new File(fetched, "providers/nodes.yaml").isFile(), "provider prefetched");
       check(
           new File(fetched, "providers/nodes.yaml.subscription-userinfo").isFile(),
@@ -420,7 +399,10 @@ public final class CompatSmoke {
                 throw new AssertionError(e);
               }
             });
-    Libclash.writeOverride(1, "{\"mode\":\"direct\"}");
+    Libclash.writeSessionOverride("{\"mode\":\"direct\"}");
+    Done logLoad = new Done();
+    Libclash.loadFromBytes(logLoad, profile.getAbsolutePath(), bytes);
+    logLoad.await(true);
     check(logged.await(5, TimeUnit.SECONDS), "log subscription");
     subscription.close();
     check(protects.get() > 0, "subscription sockets use VPN protection");

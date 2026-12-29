@@ -12,6 +12,7 @@ import (
 
 	"cfa/native/config"
 	_ "cfa/native/config/api"
+	"github.com/metacubex/mihomo/component/age"
 )
 
 // Completion receives an empty errorText on success, otherwise an error message.
@@ -23,16 +24,13 @@ type FetchCallback interface {
 	Complete(errorText string)
 }
 
-// SupportsSubscriptionRequestHeaders identifies bindings with scoped request headers.
-func SupportsSubscriptionRequestHeaders() bool { return true }
-
 var fetchTasks = struct {
 	sync.Mutex
 	values map[int64]context.CancelFunc
 }{values: make(map[int64]context.CancelFunc)}
 
-// FetchAndValid starts an asynchronous fetch. taskID must be unique until Complete.
-func FetchAndValid(callback FetchCallback, taskID int64, path, url, optionsJSON string) error {
+// PrepareProfile starts an asynchronous fetch. taskID must be unique until Complete.
+func PrepareProfile(callback FetchCallback, taskID int64, path, url, optionsJSON string) error {
 	if callback == nil {
 		return errors.New("fetch callback is required")
 	}
@@ -48,10 +46,10 @@ func FetchAndValid(callback FetchCallback, taskID int64, path, url, optionsJSON 
 	go func() {
 		defer runtime.GC()
 		defer cancel()
-		var options config.FetchOptions
+		var options config.ProfileOptions
 		err := json.Unmarshal([]byte(optionsJSON), &options)
 		if err == nil {
-			err = config.FetchAndValid(ctx, path, url, options, callback.Report)
+			err = config.PrepareProfile(ctx, path, url, options, callback.Report)
 		}
 		fetchTasks.Lock()
 		delete(fetchTasks.values, taskID)
@@ -61,7 +59,7 @@ func FetchAndValid(callback FetchCallback, taskID int64, path, url, optionsJSON 
 	return nil
 }
 
-func CancelFetch(taskID int64) {
+func CancelProfilePreparation(taskID int64) {
 	fetchTasks.Lock()
 	cancel := fetchTasks.values[taskID]
 	fetchTasks.Unlock()
@@ -74,7 +72,7 @@ func Load(callback Completion, path string) error {
 	if callback == nil {
 		return errors.New("completion callback is required")
 	}
-	go func() { callback.Complete(errorText(config.Load(path))); runtime.GC() }()
+	go func() { callback.Complete(errorText(config.Load(path))) }()
 	return nil
 }
 
@@ -84,36 +82,31 @@ func LoadFromBytes(callback Completion, path string, content []byte) error {
 	}
 	// Do not retain the Java byte-array storage after the binding call returns.
 	data := append([]byte(nil), content...)
-	go func() { callback.Complete(errorText(config.LoadBytes(path, data))); runtime.GC() }()
+	go func() { callback.Complete(errorText(config.LoadBytes(path, data))) }()
 	return nil
 }
 
-func ReadOverride(slot int32) string { return config.ReadOverride(config.OverrideSlot(slot)) }
-func WriteOverride(slot int32, content string) {
-	config.WriteOverride(config.OverrideSlot(slot), content)
-}
-func ClearOverride(slot int32) { config.ClearOverride(config.OverrideSlot(slot)) }
+func ReadSessionOverride() string { return config.ReadSessionOverride() }
 
-// SetAgeSecretKey clears the global keys when key is empty.
+// WriteSessionOverride replaces the override for future loads, without changing the live core.
+func WriteSessionOverride(content string) error { return config.WriteSessionOverride(content) }
+
+// SetAgeSecretKey affects runtime loads and providers, never a profile preparation.
 func SetAgeSecretKey(key string) {
 	if key == "" {
-		config.SetGlobalSecretKeys()
+		age.SetGlobalSecretKeys()
 	} else {
-		config.SetGlobalSecretKeys(key)
+		age.SetGlobalSecretKeys(key)
 	}
 }
 
-// DecryptAge returns plaintext; failures become Java exceptions.
-func DecryptAge(content, secretKeys string) (string, error) {
-	var keys []string
-	if secretKeys != "" {
-		keys = append(keys, secretKeys)
-	}
-	result, err := config.DecryptBytes([]byte(content), keys...)
+func DecryptAge(content, keys string) (string, error) {
+	result, err := config.DecryptBytes([]byte(content), keys)
 	return string(result), err
 }
 
-func VeritySecretKeys(keys string) bool { return config.VeritySecretKeys(keys) == nil }
+func ValidateAgeKeys(keys string) bool { return keys == "" || age.VeritySecretKeys(keys) == nil }
+
 func errorText(err error) string {
 	if err != nil {
 		return err.Error()
@@ -128,5 +121,3 @@ func marshalJSON(value any) string {
 	}
 	return string(data)
 }
-
-func errorResponse(err error) string { return marshalJSON(map[string]string{"error": err.Error()}) }

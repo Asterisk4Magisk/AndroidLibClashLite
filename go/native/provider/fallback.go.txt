@@ -1,0 +1,29 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package outboundgroup
+
+import (
+	"context"
+	"fmt"
+
+	C "github.com/metacubex/mihomo/constant"
+)
+
+// Only an empty group's COMPATIBLE fallback can silently bypass a provider's
+// named proxy. Explicit group members and ordinary user traffic are unchanged.
+func providerFallback(proxy C.Proxy) C.Proxy {
+	if proxy.Type() == C.Compatible {
+		return guardedFallback{proxy}
+	}
+	return proxy
+}
+
+type guardedFallback struct{ C.Proxy }
+
+func (p guardedFallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	if metadata.Type == C.INNER && metadata.SpecialProxy != "" {
+		return nil, fmt.Errorf("no available proxy in %s", metadata.SpecialProxy)
+	}
+	return p.Proxy.DialContext(ctx, metadata)
+}

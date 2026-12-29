@@ -3,16 +3,28 @@
 
 package config
 
-import "github.com/metacubex/mihomo/component/age"
+import (
+	"bytes"
+	"io"
+	"strings"
 
-func SetGlobalSecretKeys(secretKeys ...string) {
-	age.SetGlobalSecretKeys(secretKeys...)
-}
+	"github.com/metacubex/age"
+	"github.com/metacubex/age/armor"
+)
 
-func DecryptBytes(data []byte, secretKeys ...string) ([]byte, error) {
-	return age.DecryptBytes(data, secretKeys...)
-}
-
-func VeritySecretKeys(secretKeys ...string) error {
-	return age.VeritySecretKeys(secretKeys...)
+// The runtime helper also tries the active session's identities. Imports and
+// explicit decryption must only use the identities supplied by the caller.
+func DecryptBytes(data []byte, keys string) ([]byte, error) {
+	if !bytes.HasPrefix(data, []byte(armor.Header)) {
+		return data, nil
+	}
+	identities, err := age.ParseIdentities(strings.NewReader(keys))
+	if err != nil {
+		return nil, err
+	}
+	reader, err := age.Decrypt(armor.NewReader(bytes.NewReader(data)), identities...)
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(reader)
 }

@@ -5,12 +5,14 @@
 import json
 import re
 import shutil
+import textwrap
 
 
-def replace_once(text, old, new):
-    if text.count(old) != 1:
-        raise ValueError(f'Upstream changed: expected exactly one {old!r}')
-    return text.replace(old, new, 1)
+def replace_checked(text, old, new, count=1):
+    actual = text.count(old)
+    if actual != count:
+        raise ValueError(f'Upstream changed: expected {count} occurrences of {old!r}, found {actual}')
+    return text.replace(old, new)
 
 
 def prepare_sources(repo, work, core):
@@ -23,26 +25,35 @@ def prepare_sources(repo, work, core):
     for name in repo.glob('libclash*.go'):
         shutil.copyfile(name, source / name.name)
     main = (core / 'main.go').read_text(encoding='utf-8')
-    main = replace_once(main, 'func init() {', 'func initMihomoCLI() {')
-    main = replace_once(main, 'func main() {', 'func mihomoCLIMain() {')
-    main = replace_once(main, '\tif geodataMode {',
-                        '\tif !testConfig {\n'
-                        '\t\tstopRuntimeServices := startRuntimeServices(C.Path.HomeDir())\n'
-                        '\t\tdefer stopRuntimeServices()\n'
-                        '\t}\n\n\tif geodataMode {')
+    main = replace_checked(main, 'func init() {', 'func initMihomoCLI() {')
+    main = replace_checked(main, 'func main() {', 'func mihomoCLIMain() {')
+    main = replace_checked(main, '\tif geodataMode {',
+                           '\tif !testConfig {\n'
+                           '\t\tstopRuntimeServices := startRuntimeServices(C.Path.HomeDir())\n'
+                           '\t\tdefer stopRuntimeServices()\n'
+                           '\t}\n\n\tif geodataMode {')
     cli = work / 'cli'
     cli.mkdir(exist_ok=True)
     (cli / 'mihomo_cli.go').write_text(main, encoding='utf-8')
     shutil.copyfile(repo / 'native/cli/export.go.txt', cli / 'cli_export.go')
+    shutil.copyfile(repo / 'native/cli/prepare.go.txt', cli / 'cli_prepare.go')
 
     patches = {}
-    def patch(name, old, new):
-        text = patches.get(name, (core / name).read_text(encoding='utf-8'))
-        patches[name] = replace_once(text, old, new)
 
-    patch_proxy_ip(patch)
+    def patch(name, old, new, count=1):
+        text = patches[name] if name in patches else (core / name).read_text(encoding='utf-8')
+        patches[name] = replace_checked(text, old, new, count)
+
+    patch_proxy_ip(patch, core)
     patch_dns_events(patch)
     patch_background_tasks(patch)
+    # Carry usage between the child and the runtime without sharing cache.db.
+    patch('adapter/provider/provider.go', 'cachefile.Cache().GetSubscriptionInfo(pp.Name())',
+          'pp.subscriptionUsage(cachefile.Cache())')
+    patch('adapter/provider/provider.go', 'cachefile.Cache().SetSubscriptionInfo(name, subscriptionInfo)',
+          'saveSubscriptionUsage(cachefile.Cache(), name, httpVehicle.Path(), subscriptionInfo)')
+    # Empty groups must not silently send a named provider download direct.
+    patch('adapter/outboundgroup/groupbase.go', 'gb.EmptyFallback()', 'providerFallback(gb.EmptyFallback())')
     # tsnet sends sign-in URLs to the user and debug loggers.
     for level in ('Infoln', 'Debugln'):
         patch('adapter/outbound/tailscale.go',
@@ -227,6 +238,13 @@ func (m *Metadata) SourceValid() bool {''')
         'listener/socks/asterisk_flow.go': 'flowmeta/mihomo.go.txt',
         'component/process/asterisk_flow.go': 'flowmeta/asterisk_flow.go.txt',
         'component/process/asterisk_flow_android.go': 'flowmeta/asterisk_flow_android.go.txt',
+        'hub/executor/asterisk_routing.go': 'cli/routing.go.txt',
+        'adapter/provider/asterisk_usage.go': 'provider/usage.go.txt',
+        'adapter/outboundgroup/asterisk_fallback.go': 'provider/fallback.go.txt',
+        'adapter/outboundgroup/asterisk_probe.go': 'proxyip/group.go.txt',
+        'common/lru/asterisk_peek.go': 'proxyip/peek.go.txt',
+        'dns/asterisk_events.go': 'dnsevents/resolver.go.txt',
+        'tunnel/asterisk_dns.go': 'dnsevents/dialer.go.txt',
     }.items():
         target = core / relative
         if target.exists():
@@ -267,10 +285,22 @@ def patch_background_tasks(patch):
           'for range ticker.C {\n\t\t\tpowerhint.Wait(context.Background())')
 
 
-def patch_proxy_ip(patch):
+def patch_proxy_ip(patch, core):
     groups = 'adapter/outboundgroup/'
-    for name in ('selector.go', 'fallback.go', 'urltest.go', 'loadbalance.go'):
-        patch(groups + name, 'import (', 'import (\n\t"cfa/native/proxyip"')
+    # Branch at the dial entry points, before touching providers, failure
+    # counters or handshake callbacks. Ordinary dials keep the upstream body.
+    for name, receiver in (('selector', 's'), ('fallback', 'f'), ('urltest', 'u'), ('loadbalance', 'lb')):
+        path = groups + name + '.go'
+        source = (core / path).read_text(encoding='utf-8')
+        patch(path, 'import (', 'import (\n\t"cfa/native/proxyip"')
+        for method, probe in (('DialContext', 'dialProbe'), ('ListenPacketContext', 'listenProbe')):
+            prefix = rf'^func \({receiver} \*\w+\) {method}\(ctx context\.Context, metadata \*C\.Metadata\)'
+            signatures = re.findall(prefix + r' .* \{$', source, re.M)
+            if len(signatures) != 1:
+                raise ValueError(f'Upstream changed: expected one {method} in {path}')
+            signature = signatures[0]
+            patch(path, signature, signature + '\n\tif proxyip.ReadOnly(ctx) {\n'
+                  f'\t\treturn {probe}(ctx, metadata, {receiver})\n\t}}')
 
     base = groups + 'groupbase.go'
     patch(base, 'func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {',
@@ -283,14 +313,11 @@ def patch_proxy_ip(patch):
           '\t\tproviderVersions[i] = pd.Version()\n'
           '\t\tif !cache && providerVersions[i] == 0 && pd.VehicleType() != P.Compatible {\n'
           '\t\t\thasUnloadedProvider = true\n\t\t}')
-    patch(base, '\t\treturn []C.Proxy{gb.EmptyFallback()}',
-          '\t\tif hasUnloadedProvider {\n\t\t\treturn nil\n\t\t}\n'
-          '\t\treturn []C.Proxy{gb.EmptyFallback()}')
+    patch(base, '\tif len(proxies) == 0 {',
+          '\tif len(proxies) == 0 {\n\t\tif hasUnloadedProvider {\n\t\t\treturn nil\n\t\t}')
     patch(base, '\tgb.providerVersions = providerVersions\n\tgb.providerProxies = proxies',
           '\tif cache {\n\t\tgb.providerVersions = providerVersions\n'
           '\t\tgb.providerProxies = proxies\n\t}')
-    patch(base, 'type GroupBase struct {',
-          'var errProbeNoCandidates = errors.New("no active proxy candidates")\n\ntype GroupBase struct {')
 
     selector = groups + 'selector.go'
     fallback = groups + 'fallback.go'
@@ -304,20 +331,9 @@ def patch_proxy_ip(patch):
           'selected:   atomic.NewTypedValue(selectorOption.DefaultSelected),')
     patch(selector, '\t\t\ts.selected = name', '\t\t\ts.selected.Store(name)')
     patch(selector, '\ts.selected = name', '\ts.selected.Store(name)')
-    for method in ('DialContext', 'ListenPacketContext'):
-        patch(selector, f's.selectedProxy(true).{method}(ctx, metadata)',
-              f'proxy.{method}(ctx, metadata)')
-    for call in ('c, err := proxy.DialContext', 'pc, err := proxy.ListenPacketContext'):
-        patch(selector, '\t' + call, '\tproxy := s.dialProxy(ctx)\n'
-              '\tif proxy == nil {\n\t\treturn nil, errProbeNoCandidates\n\t}\n\t' + call)
     patch(selector, '\tproxies := s.GetProxies(touch)\n\tfor _, proxy := range proxies {\n'
           '\t\tif proxy.Name() == s.selected {',
           '\treturn s.selectFrom(s.GetProxies(touch))\n}\n\n'
-          'func (s *Selector) dialProxy(ctx context.Context) C.Proxy {\n'
-          '\tif proxyip.ReadOnly(ctx) {\n\t\tproxies := s.groupProxies(false, false)\n'
-          '\t\tif len(proxies) == 0 {\n\t\t\treturn nil\n\t\t}\n'
-          '\t\treturn s.selectFrom(proxies)\n\t}\n'
-          '\treturn s.selectedProxy(true)\n}\n\n'
           'func (s *Selector) selectFrom(proxies []C.Proxy) C.Proxy {\n'
           '\tselected := s.selected.Load()\n\tfor _, proxy := range proxies {\n'
           '\t\tif proxy.Name() == selected {')
@@ -330,11 +346,6 @@ def patch_proxy_ip(patch):
     patch(fallback, '\tproxies := f.GetProxies(touch)\n\tfor _, proxy := range proxies {\n'
           '\t\tif len(f.selected) == 0 {',
           '\treturn f.findAliveFrom(f.GetProxies(touch), true)\n}\n\n'
-          'func (f *Fallback) dialProxy(ctx context.Context) C.Proxy {\n'
-          '\tif proxyip.ReadOnly(ctx) {\n\t\tproxies := f.groupProxies(false, false)\n'
-          '\t\tif len(proxies) == 0 {\n\t\t\treturn nil\n\t\t}\n'
-          '\t\treturn f.findAliveFrom(proxies, false)\n\t}\n'
-          '\treturn f.findAliveProxy(true)\n}\n\n'
           'func (f *Fallback) findAliveFrom(proxies []C.Proxy, persist bool) C.Proxy {\n'
           '\tselected := f.selected.Load()\n\tfor _, proxy := range proxies {\n'
           '\t\tif selected == "" {')
@@ -347,96 +358,27 @@ def patch_proxy_ip(patch):
     patch(urltest, 'fastNode       C.Proxy', 'fastNode       atomic.TypedValue[C.Proxy]')
     patch(urltest, '\tu.selected = name', '\tu.selected.Store(name)')
     patch(urltest, '"fixed":          u.selected,', '"fixed":          u.selected.Load(),')
-    patch(urltest, '''\t\tproxies := u.GetProxies(touch)
-		if u.selected != "" {
-			for _, proxy := range proxies {
-				if !proxy.AliveForTestUrl(u.testUrl) {
-					continue
-				}
-				if proxy.Name() == u.selected {
-					u.fastNode = proxy
-					return proxy, nil
-				}
-			}
-		}
-
-		fast := proxies[0]
-		minDelay := fast.LastDelayForTestUrl(u.testUrl)
-		fastNotExist := true
-
-		for _, proxy := range proxies[1:] {
-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
-				fastNotExist = false
-			}
-
-			if !proxy.AliveForTestUrl(u.testUrl) {
-				continue
-			}
-
-			delay := proxy.LastDelayForTestUrl(u.testUrl)
-			if delay < minDelay {
-				fast = proxy
-				minDelay = delay
-			}
-
-		}
-		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
-			u.fastNode = fast
-		}
-		return u.fastNode, nil''',
-          '''\t\tchosen := u.fastFrom(u.GetProxies(touch))
-		u.fastNode.Store(chosen)
-		return chosen, nil''')
-    patch(urltest, '// SupportUDP implements C.ProxyAdapter',
-          '''func (u *URLTest) dialProxy(ctx context.Context) C.Proxy {
-	if proxyip.ReadOnly(ctx) {
-		proxies := u.groupProxies(false, false)
-		if len(proxies) == 0 {
-			return nil
-		}
-		return u.fastFrom(proxies)
-	}
-	return u.fast(true)
-}
-
-func (u *URLTest) fastFrom(proxies []C.Proxy) C.Proxy {
-	if selected := u.selected.Load(); selected != "" {
-		for _, proxy := range proxies {
-			if proxy.AliveForTestUrl(u.testUrl) && proxy.Name() == selected {
-				return proxy
-			}
-		}
-	}
-
-	incumbent := u.fastNode.Load()
-	fast := proxies[0]
-	minDelay := fast.LastDelayForTestUrl(u.testUrl)
-	fastNotExist := true
-	for _, proxy := range proxies[1:] {
-		if incumbent != nil && proxy.Name() == incumbent.Name() {
-			fastNotExist = false
-		}
-		if !proxy.AliveForTestUrl(u.testUrl) {
-			continue
-		}
-		if delay := proxy.LastDelayForTestUrl(u.testUrl); delay < minDelay {
-			fast = proxy
-			minDelay = delay
-		}
-	}
-	if incumbent == nil || fastNotExist || !incumbent.AliveForTestUrl(u.testUrl) || incumbent.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
-		return fast
-	}
-	return incumbent
-}
-
-// SupportUDP implements C.ProxyAdapter''')
+    # Share the pinned core's URLTest selection and tolerance logic. Only
+    # the normal singleflight path publishes the chosen node.
+    source = (core / urltest).read_text(encoding='utf-8')
+    start = '\t\tproxies := u.GetProxies(touch)\n'
+    end = '\t\treturn u.fastNode, nil'
+    body = source[source.index(start) + len(start):source.index(end)]
+    patch(urltest, start + body + end,
+          '\t\tchosen := u.fastFrom(u.GetProxies(touch))\n'
+          '\t\tu.fastNode.Store(chosen)\n\t\treturn chosen, nil')
+    body = replace_checked(body, 'u.fastNode = proxy\n\t\t\t\t\treturn proxy, nil', 'return proxy')
+    body = re.sub(r'\bu\.(selected|fastNode)\b', r'\1', body)
+    anchor = 'func (u *URLTest) fast(touch bool) C.Proxy {'
+    patch(urltest, anchor,
+          'func (u *URLTest) fastFrom(proxies []C.Proxy) C.Proxy {\n'
+          '\tselected, fastNode := u.selected.Load(), u.fastNode.Load()\n'
+          + textwrap.indent(textwrap.dedent(body), '\t') + '\treturn fastNode\n}\n\n' + anchor)
 
     balance = groups + 'loadbalance.go'
     strategy_args = 'proxies []C.Proxy, metadata *C.Metadata, touch bool'
     patch(balance, f'type strategyFn = func({strategy_args})',
-          f'type readOnlySelection struct{{}}\n\ntype strategyFn = func({strategy_args}, probe ...readOnlySelection)')
+          f'type strategyFn = func({strategy_args}, probe ...readOnlySelection)')
     for mode, first_line in (
         ('_', 'idxMutex.Lock()'),
         ('_', 'key := utils.MapHash(keyOf(metadata))\n\t\tbuckets :='),
@@ -450,44 +392,6 @@ func (u *URLTest) fastFrom(proxies []C.Proxy) C.Proxy {
           '\t\t\tidx, has = lruCache.Get(key)\n\t\t}')
     patch(balance, 'if !has || nowIdx != idx {', 'if !readOnly && (!has || nowIdx != idx) {')
     patch(balance, '\t\tlruCache.Set(key, 0)', '\t\tif !readOnly {\n\t\t\tlruCache.Set(key, 0)\n\t\t}')
-    patch(balance, 'return lb.strategyFn(proxies, metadata, touch)',
-          'return lb.strategyFn(proxies, metadata, touch)\n}\n\n'
-          'func (lb *LoadBalance) dialProxy(ctx context.Context, metadata *C.Metadata) C.Proxy {\n'
-          '\tif proxyip.ReadOnly(ctx) {\n'
-          '\t\tproxies := lb.groupProxies(false, false)\n'
-          '\t\tif len(proxies) == 0 {\n\t\t\treturn nil\n\t\t}\n'
-          '\t\treturn lb.strategyFn(proxies, metadata, false, readOnlySelection{})\n\t}\n'
-          '\treturn lb.Unwrap(metadata, true)')
-
-    for path, group, pick, method in (
-        (fallback, 'f', 'f.findAliveProxy(true)', 'f.dialProxy(ctx)'),
-        (urltest, 'u', 'u.fast(true)', 'u.dialProxy(ctx)'),
-        (balance, 'lb', 'lb.Unwrap(metadata, true)', 'lb.dialProxy(ctx, metadata)'),
-    ):
-        pick_read_only = '\tproxy := ' + method + '\n\tif proxy == nil {\n\t\treturn nil, errProbeNoCandidates\n\t}\n'
-        patch(path, '\tproxy := ' + pick + '\n\tc', pick_read_only + '\tc')
-        second = '\tproxy := ' + pick + '\n'
-        patch(path, second, pick_read_only)
-        failure = '\n\t\t' + group + '.onDialFailed(proxy.Type(), err, ' + group + '.healthCheck)\n\t}\n\n\tif N.NeedHandshake'
-        patch(path, '\t} else {' + failure, '\t} else if !proxyip.ReadOnly(ctx) {' + failure)
-        patch(path, '\tif N.NeedHandshake(c) {', '\tif !proxyip.ReadOnly(ctx) && N.NeedHandshake(c) {')
-    patch(urltest, '\t} else {\n\t\tu.onDialFailed(proxy.Type(), err, u.healthCheck)\n\t}\n\n\treturn pc',
-          '\t} else if !proxyip.ReadOnly(ctx) {\n\t\tu.onDialFailed(proxy.Type(), err, u.healthCheck)\n\t}\n\n\treturn pc')
-
-    patch('common/lru/lrucache.go', '// Get returns any representation',
-          '''// Peek reads a live entry without moving it or expiring it from the cache.
-func (c *LruCache[K, V]) Peek(key K) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	el := c.cache[key]
-	if el == nil || (!c.staleReturn && c.maxAge > 0 && el.Value.expires <= time.Now().Unix()) {
-		return lo.Empty[V](), false
-	}
-	return el.Value.value, true
-}
-
-// Get returns any representation''')
-
     reject = 'adapter/outbound/reject.go'
     patch(reject, 'import (', 'import (\n\t"cfa/native/proxyip"')
     for signature in (
@@ -539,7 +443,7 @@ def patch_dns_events(patch):
     resolver = 'dns/resolver.go'
     util = 'dns/util.go'
     dialer = 'tunnel/dns_dialer.go'
-    for path in (relay, server, service, resolver, util, dialer):
+    for path in (relay, server, service, resolver, dialer):
         patch(path, 'import (', f'import (\n\t"{event}"')
 
     # A DNS stream can outlive an observation session. Prepare its owner per message.
@@ -598,113 +502,37 @@ def patch_dns_events(patch):
           'if !ipv6 && q.Qtype == D.TypeAAAA {\n\t\t\tdnsevents.SourceIfUnknown(ctx, "local")\n'
           '\t\t\treturn handleMsgWithEmptyAnswer(r), nil')
 
-    # Carry the winning attempt through fallback and singleflight, including
-    # followers whose response is copied by the existing resolver.
-    patch(resolver, 'type result struct {', 'type result struct {\n\tOrigin *dnsevents.Origin')
-    patch(resolver, 'type result struct {', 'type dnsResult struct {\n\tMsg *D.Msg\n'
-          '\tOrigin *dnsevents.Origin\n}\n\ntype result struct {')
+    # Keep origin with the selected answer. The embedded message lets
+    # upstream retry, IP filtering and response checks stay unchanged.
+    patch(resolver, 'type result struct {\n\tMsg   *D.Msg', 'type result struct {\n\tdnsResult')
     patch(resolver, 'singleflight.Group[*D.Msg]', 'singleflight.Group[dnsResult]')
     patch(resolver, '\tif hit {\n\t\tlog.Debugln("[DNS] cache hit',
           '\tif hit {\n\t\tdnsevents.SetOrigin(ctx, dnsevents.Origin{Source: "cache"})\n'
           '\t\tlog.Debugln("[DNS] cache hit')
     patch(resolver, 'fn := func() (result *D.Msg, err error) {',
           'fn := func() (result dnsResult, err error) {')
-    patch(resolver, '\t\t\t\tresult = &D.Msg{}\n\t\t\t\tresult.Opcode = retryNum',
-          '\t\t\t\tresult.Msg = &D.Msg{}\n\t\t\t\tresult.Msg.Opcode = retryNum')
+    patch(resolver, 'result = &D.Msg{}', 'result = dnsResult{Msg: &D.Msg{}}')
     patch(resolver, 'putMsgToCache(r.cache, q, result)', 'putMsgToCache(r.cache, q, result.Msg)')
-    patch(resolver, 'return r.ipExchange(ctx, m)',
-          'result.Msg, result.Origin, err = r.ipExchange(ctx, m)\n\t\t\treturn')
-    for clients in ('matched', 'r.main'):
-        patch(resolver, f'result, cache, err = batchExchange(ctx, {clients}, m)',
-              f'result.Msg, result.Origin, cache, err = batchExchange(ctx, {clients}, m, true)')
     patch(resolver, 'singleflight.Result[*D.Msg]', 'singleflight.Result[dnsResult]')
-    patch(resolver, 'if err != nil && !shared && ret.Opcode < retryMax { // retry\n'
-                    '\t\t\t\t\tr.group.DoChan(q.String(), fn)',
-          'if err != nil && !shared && ret.Msg.Opcode < retryMax { // retry\n'
-          '\t\t\t\t\tr.group.DoChan(q.String(), fn)')
-    patch(resolver, 'if err != nil && !shared && ret.Opcode < retryMax { // retry\n'
-                    '\t\tr.group.DoChan(q.String(), fn)',
-          'if err != nil && !shared && ret.Msg.Opcode < retryMax { // retry\n'
-          '\t\tr.group.DoChan(q.String(), fn)')
     patch(resolver, '\t\tmsg = ret\n\t\tif shared {',
-          '\t\tmsg = ret.Msg\n\t\tif ret.Origin != nil { dnsevents.SetOrigin(ctx, *ret.Origin) }\n\t\tif shared {')
-    patch(resolver, 'func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error)',
-          'func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) '
-          '(msg *D.Msg, origin *dnsevents.Origin, err error)')
-    # Individual branches have distinct surrounding text in the pinned core.
-    for clients in ('matched', 'r.fallback'):
-        patch(resolver, f'res := <-r.asyncExchange(ctx, {clients}, m)\n\t\treturn res.Msg, res.Error',
-              f'res := <-r.asyncExchange(ctx, {clients}, m)\n\t\treturn res.Msg, res.Origin, res.Error')
-    for suffix in ('\n\t\treturn', ' // no need to wait for fallback result', '\n\treturn'):
-        patch(resolver, 'msg, err = res.Msg, res.Error' + suffix,
-              'msg, origin, err = res.Msg, res.Origin, res.Error' + suffix)
-    patch(resolver, 'res, _, err := batchExchange(ctx, client, msg)\n\t\tch <- &result{Msg: res, Error: err}',
-          'res, origin, _, err := batchExchange(ctx, client, msg, true)\n'
-          '\t\tch <- &result{Msg: res, Origin: origin, Error: err}')
-    # The outer attempt already describes these system transports. Their
-    # nested exchanges discard origin and cannot publish independent events.
-    for path, clients in (('dns/dhcp.go', 'clients'), ('dns/system.go', 'dnsClients')):
-        patch(path, f'msg, _, err = batchExchange(ctx, {clients}, m)',
-              f'msg, _, _, err = batchExchange(ctx, {clients}, m, false)')
+          '\t\tmsg = ret.Msg\n\t\tif ret.origin != nil { dnsevents.SetOrigin(ctx, *ret.origin) }\n\t\tif shared {')
+    patch(resolver, 'ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error)',
+          'ipExchange(ctx context.Context, m *D.Msg) (msg dnsResult, err error)')
+    patch(resolver, 'res.Msg, res.Error', 'res.dnsResult, res.Error', count=5)
+    patch(resolver, '&result{Msg: res, Error: err}', '&result{dnsResult: res, Error: err}')
+    for clients, msg in (('matched', 'm'), ('r.main', 'm'), ('client', 'msg')):
+        patch(resolver, f'batchExchange(ctx, {clients}, {msg})',
+              f'batchExchangeWithOrigin(ctx, {clients}, {msg}, true)')
 
-    patch(util, 'func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg)',
-          'func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg, observe bool)')
-    patch(util, '(msg *D.Msg, cache bool, err error) {\n\tcache = true',
-          '(msg *D.Msg, origin *dnsevents.Origin, cache bool, err error) {\n\tcache = true')
-    patch(util, 'picker.WithTimeout[*D.Msg](ctx, resolver.DefaultDNSTimeout)',
-          'picker.WithTimeout[dnsResult](ctx, resolver.DefaultDNSTimeout)')
-    patch(util, 'return msg, false, err',
-          'if observe && dnsevents.Enabled() { origin = &dnsevents.Origin{Source: "local"} }\n\t\treturn msg, origin, false, err')
-    patch(util, 'fast.Go(func() (*D.Msg, error) {',
-          'fast.Go(func() (dnsResult, error) {')
-    patch(util, 'import (', 'import (\n\t"sync/atomic"')
-    patch(util, 'func batchExchange(', '''// DNS event attribution follows the actual wrapper path of the successful attempt.
-func describeDNSAttempt(c dnsClient, msg *D.Msg) (*dnsevents.Origin, bool) {
-	for {
-		if filter, ok := c.(clientWithDisableTypes); ok && slices.ContainsFunc(msg.Question, filter.inQuestion) {
-			return &dnsevents.Origin{Source: "local"}, false
-		}
-		wrapper, ok := c.(interface{ Unwrap() dnsClient })
-		if !ok {
-			break
-		}
-		c = wrapper.Unwrap()
-	}
-	switch c.(type) {
-	case rcodeClient:
-		return &dnsevents.Origin{Source: "local"}, false
-	case *systemClient, *dhcpClient, *easyTierDNSClient, *tailscaleDNSClient:
-		// These clients do not expose the winning endpoint.
-		return &dnsevents.Origin{Source: "upstream"}, false
-	case *dnsOverQUIC:
-		return &dnsevents.Origin{Source: "upstream", Upstream: c, UpstreamScheme: "quic"}, false
-	case *client:
-		return &dnsevents.Origin{Source: "upstream", Upstream: c}, true
-	default:
-		return &dnsevents.Origin{Source: "upstream", Upstream: c}, false
-	}
-}
-
-func batchExchange(''')
-    patch(util, '\t\t\tm, err := client.ExchangeContext(ctx, m)',
-          '\t\t\tctx := ctx\n\t\t\tvar origin *dnsevents.Origin\n'
-          '\t\t\tvar egress *atomic.Pointer[dnsevents.Egress]\n'
-          '\t\t\tif observe && dnsevents.Enabled() {\n'
-          '\t\t\t\tvar fresh bool\n\t\t\t\torigin, fresh = describeDNSAttempt(client, m)\n'
-          '\t\t\t\tif fresh { ctx, egress = dnsevents.TrackEgress(ctx) }\n\t\t\t}\n'
-          '\t\t\tm, err := client.ExchangeContext(ctx, m)')
-    patch(util, '\t\t\t\treturn nil, err' + '\n\t\t\t} else if cache',
-          '\t\t\t\treturn dnsResult{}, err' + '\n\t\t\t} else if cache')
-    patch(util, 'return nil, errors.New("server failure: "',
-          'return dnsResult{}, errors.New("server failure: "')
-    patch(util, '\t\t\treturn m, nil\n\t\t})',
-          '\t\t\tif egress != nil {\n'
-          '\t\t\t\tif info := egress.Load(); info != nil { origin.Egress = *info }\n'
-          '\t\t\t}\n'
-          '\t\t\treturn dnsResult{Msg: m, Origin: origin}, nil\n\t\t})')
-    patch(util, '\tmsg = fast.Wait()\n\tif msg == nil {',
-          '\tif selected := fast.Wait(); selected.Msg != nil {\n'
-          '\t\tmsg, origin = selected.Msg, selected.Origin\n\t} else {')
+    patch(util, 'func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.Msg,',
+          'func batchExchangeWithOrigin(ctx context.Context, clients []dnsClient, m *D.Msg, observe bool) (msg dnsResult,')
+    patch(util, 'picker.WithTimeout[*D.Msg]', 'picker.WithTimeout[dnsResult]')
+    patch(util, 'fast.Go(func() (*D.Msg, error) {', 'fast.Go(func() (dnsResult, error) {')
+    patch(util, 'client.ExchangeContext(ctx, m)', 'exchangeDNS(ctx, client, m, observe)', count=2)
+    patch(util, 'return nil, err\n\t\t\t} else if cache', 'return dnsResult{}, err\n\t\t\t} else if cache')
+    patch(util, 'return nil, errors.New("server failure: "', 'return dnsResult{}, errors.New("server failure: "')
+    patch(util, 'msgToLogString(m), client.Address()', 'msgToLogString(m.Msg), client.Address()')
+    patch(util, 'msg = fast.Wait()\n\tif msg == nil', 'msg = fast.Wait()\n\tif msg.Msg == nil')
 
     patch(dialer, '\t\t\treturn dialer.DialContext(ctx, network, addr, opts...)',
           '\t\t\tdnsevents.SetEgress(ctx, "direct", "")\n\t\t\treturn dialer.DialContext(ctx, network, addr, opts...)')
@@ -715,47 +543,6 @@ func batchExchange(''')
           '\t\trecordDNSEgress(ctx, proxyAdapter, conn)\n\t\tlogMetadata(metadata, rule, conn)')
     patch(dialer, '\t\tlogMetadata(metadata, rule, packetConn)',
           '\t\trecordDNSEgress(ctx, proxyAdapter, packetConn)\n\t\tlogMetadata(metadata, rule, packetConn)')
-    patch(dialer, 'const DnsRespectRules = "RULES"',
-          '''const DnsRespectRules = "RULES"
-
-func recordDNSEgress(ctx context.Context, adapter C.ProxyAdapter, connection C.Connection) {
-	if !dnsevents.TrackingEgress(ctx) {
-		return
-	}
-	name := connection.Chains().Last()
-	if name == "" {
-		return
-	}
-	if name != adapter.Name() {
-		configMux.RLock()
-		leaf := proxies[name]
-		provider := providers[connection.ProviderChains().Last()]
-		configMux.RUnlock()
-		if provider != nil {
-			leaf = nil
-			for _, candidate := range provider.Proxies() {
-				if candidate.Name() == name {
-					leaf = candidate
-					break
-				}
-			}
-		}
-		if leaf == nil {
-			dnsevents.SetEgress(ctx, "", name)
-			return
-		}
-		adapter = leaf
-	}
-	kind := adapter.Type()
-	switch kind {
-	case C.Direct:
-		dnsevents.SetEgress(ctx, "direct", name)
-	case C.Selector, C.Fallback, C.LoadBalance, C.URLTest, C.Compatible, C.Dns, C.Reject, C.RejectDrop, C.Pass:
-		// No identifiable network egress.
-	default:
-		dnsevents.SetEgress(ctx, "proxy", name)
-	}
-}''')
 
     tun = 'listener/sing_tun/dns.go'
     patch(tun, 'import (', 'import (\n\t"cfa/native/dnsevents/owner"')

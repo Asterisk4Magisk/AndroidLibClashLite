@@ -4,7 +4,7 @@
 use anyhow::Result;
 use jni::{
     objects::{JByteArray, JClass, JObject, JString},
-    sys::{jboolean, jint, jstring},
+    sys::{jint, jstring},
     JNIEnv,
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -50,13 +50,6 @@ pub extern "system" fn Java_libclash_NativeBridge_notifyDnsChanged(
     });
 }
 
-#[no_mangle]
-pub extern "system" fn Java_libclash_NativeBridge_coreVersion(
-    mut env: JNIEnv,
-    _: JClass,
-) -> jstring {
-    boundary(&mut env, |env| output(env, crate::CORE_VERSION.into()))
-}
 #[no_mangle]
 pub extern "system" fn Java_libclash_NativeBridge_capabilities(
     mut env: JNIEnv,
@@ -112,13 +105,6 @@ pub extern "system" fn Java_libclash_NativeBridge_loadFromBytes(
     });
 }
 #[no_mangle]
-pub extern "system" fn Java_libclash_NativeBridge_isRunning(
-    mut env: JNIEnv,
-    _: JClass,
-) -> jboolean {
-    boundary(&mut env, |_| Ok(u8::from(crate::engine::is_running())))
-}
-#[no_mangle]
 pub extern "system" fn Java_libclash_NativeBridge_stopTun(mut env: JNIEnv, _: JClass) {
     boundary(&mut env, |_| {
         #[cfg(unix)]
@@ -149,35 +135,6 @@ pub extern "system" fn Java_libclash_NativeBridge_traffic(mut env: JNIEnv, _: JC
 pub extern "system" fn Java_libclash_NativeBridge_readLogs(mut env: JNIEnv, _: JClass) -> jstring {
     boundary(&mut env, |env| output(env, crate::logging::read()))
 }
-#[no_mangle]
-pub extern "system" fn Java_libclash_NativeBridge_validate(
-    mut env: JNIEnv,
-    _: JClass,
-    home: JString,
-    base: JString,
-    content: JByteArray,
-) {
-    checked(&mut env, |env| {
-        let home = string(env, &home)?;
-        let base = string(env, &base)?;
-        let bytes = env.convert_byte_array(&content)?;
-        let bytes = serde_yaml::to_string(&crate::profile::decode(&bytes)?)?;
-        std::fs::create_dir_all(&base)?;
-        let mut file = tempfile::NamedTempFile::new_in(&base)?;
-        std::io::Write::write_all(&mut file, bytes.as_bytes())?;
-        let output = std::process::Command::new(crate::compat::launcher()?)
-            .args(["-t", "-d", &home, "-b", &base, "-f"])
-            .arg(file.path())
-            .output()?;
-        anyhow::ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    });
-}
-
 #[no_mangle]
 pub extern "system" fn Java_libclash_NativeBridge_command(
     mut env: JNIEnv,
@@ -250,27 +207,5 @@ pub extern "system" fn Java_libclash_NativeBridge_startTunWithDns(
         }
         #[cfg(not(unix))]
         anyhow::bail!("TUN fd embedding is Android/Unix only: {fd}, {dns}, {mtu}")
-    });
-}
-
-#[no_mangle]
-pub extern "system" fn Java_libclash_NativeBridge_queryAutoSwitch(
-    mut env: JNIEnv,
-    _: JClass,
-) -> jstring {
-    boundary(&mut env, |env| {
-        output(env, crate::engine::query_auto_switch()?)
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_libclash_NativeBridge_patchAutoSwitch(
-    mut env: JNIEnv,
-    _: JClass,
-    settings: JString,
-) {
-    boundary(&mut env, |env| {
-        let settings = string(env, &settings)?;
-        crate::engine::patch_auto_switch(&settings)
     });
 }

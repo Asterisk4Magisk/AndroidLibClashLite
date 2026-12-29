@@ -37,7 +37,7 @@ public final class Libclash {
   static volatile ContentResolver contentResolver;
   private static volatile Traffic rates = new Traffic();
   private static long lastUp, lastDown, lastSample;
-  private static String profileMode = "rule", profileLogLevel = "info";
+  private static boolean tunRunning;
   private static volatile String subtitlePattern = "";
   private static final Platform PLATFORM =
       new Platform() {
@@ -69,7 +69,7 @@ public final class Libclash {
   }
 
   public static void touch() {
-    NativeBridge.coreVersion();
+    NativeBridge.capabilities();
   }
 
   public static void init(
@@ -115,7 +115,7 @@ public final class Libclash {
     }
   }
 
-  static JSONObject prepare(String base, byte[] bytes) {
+  static JSONObject prepare(String base, byte[] bytes, String session) {
     return (JSONObject)
         nativeCall(
             "prepare",
@@ -126,10 +126,8 @@ public final class Libclash {
                 base,
                 "content",
                 java.util.Base64.getEncoder().encodeToString(bytes),
-                "persist",
-                readOverride(0),
                 "session",
-                readOverride(1)));
+                session));
   }
 
   static String call(String method, String path, String body) {
@@ -154,21 +152,8 @@ public final class Libclash {
     }
   }
 
-  static String error(Exception error) {
-    return object("error", error.getMessage() == null ? error.toString() : error.getMessage())
-        .toString();
-  }
-
   static String get(String path) {
-    try {
-      return call("GET", path, "");
-    } catch (Exception e) {
-      return error(e);
-    }
-  }
-
-  public static String coreVersion() {
-    return NativeBridge.coreVersion();
+    return call("GET", path, "");
   }
 
   public static String capabilities() {
@@ -185,6 +170,9 @@ public final class Libclash {
   public static void reset() {
     synchronized (LIFECYCLE) {
       NativeBridge.stop();
+      tunRunning = false;
+      sessionOverride = "{}";
+      setAgeSecretKey("");
       NativeBridge.notifyDnsChanged(physicalDns);
       NativeBridge.startFromBytes(
           home(),
@@ -192,8 +180,6 @@ public final class Libclash {
           "mode: rule\ndns: {enable: true, nameserver: [system://]}\nrules: ['MATCH,DIRECT']\n"
               .getBytes(StandardCharsets.UTF_8),
           PLATFORM);
-      profileMode = "rule";
-      profileLogLevel = "info";
       subtitlePattern = "";
       lastUp = lastDown = lastSample = 0;
       rates = new Traffic();
@@ -232,11 +218,9 @@ public final class Libclash {
 
   private static void loadNow(String path, byte[] bytes) throws Exception {
     synchronized (LIFECYCLE) {
-      JSONObject prepared = prepare(path, bytes);
+      JSONObject prepared = prepare(path, bytes, sessionOverride);
       String yaml = prepared.getString("yaml");
       NativeBridge.loadFromBytes(home(), path, yaml.getBytes(StandardCharsets.UTF_8), PLATFORM);
-      profileMode = prepared.getString("profileMode");
-      profileLogLevel = prepared.getString("profileLogLevel");
       subtitlePattern = prepared.getString("subtitlePattern");
     }
   }
@@ -244,16 +228,23 @@ public final class Libclash {
   public static void startTunContext(TunInterface callback) throws Exception {
     if (callback == null) throw new IllegalArgumentException("TUN callback is required");
     synchronized (LIFECYCLE) {
+      if (tunRunning) stopTun();
       tun = callback;
-      NativeBridge.setPlatform(PLATFORM);
+      try {
+        NativeBridge.setPlatform(PLATFORM);
+      } catch (Exception e) {
+        tun = null;
+        throw e;
+      }
     }
   }
 
   public static void stopTunContext() {
     synchronized (LIFECYCLE) {
-      NativeBridge.stopTun();
-      tun = null;
-      NativeBridge.setPlatform(PLATFORM);
+      if (!tunRunning && tun != null) {
+        tun = null;
+        NativeBridge.setPlatform(PLATFORM);
+      }
     }
   }
 
@@ -261,7 +252,6 @@ public final class Libclash {
       int fd,
       String stack,
       String gateway,
-      String portal,
       String dns,
       String controller,
       int mtu,
@@ -270,15 +260,27 @@ public final class Libclash {
     if (mtu < 1280 || mtu > 65535) {
       throw new IllegalArgumentException("TUN MTU must be between 1280 and 65535");
     }
+    if (fd <= 0 || callback == null)
+      throw new IllegalArgumentException("valid TUN fd and callback are required");
     nativeCall("tunOptions", object("stack", stack, "controller", controller));
     synchronized (LIFECYCLE) {
       startTunContext(callback);
-      NativeBridge.startTunWithDns(fd, dns, mtu, callback);
+      try {
+        NativeBridge.startTunWithDns(fd, dns, mtu, callback);
+        tunRunning = true;
+      } catch (Exception e) {
+        stopTunContext();
+        throw e;
+      }
     }
   }
 
   public static void stopTun() {
-    NativeBridge.stopTun();
+    synchronized (LIFECYCLE) {
+      if (tunRunning) NativeBridge.stopTun();
+      tunRunning = false;
+      stopTunContext();
+    }
   }
 
   public static void notifyDnsChanged(String servers) {
@@ -300,46 +302,14 @@ public final class Libclash {
     packages = Collections.unmodifiableMap(next);
   }
 
-  public static String readOverride(int slot) {
-    if (slot == 1) return sessionOverride;
-    if (slot != 0) throw new IllegalArgumentException("invalid override slot");
-    try {
-      return new String(
-          Files.readAllBytes(new File(home(), "override.json").toPath()), StandardCharsets.UTF_8);
-    } catch (java.io.IOException e) {
-      return "{}";
-    }
+  public static String readSessionOverride() {
+    return sessionOverride;
   }
 
-  public static void writeOverride(int slot, String content) {
-    synchronized (LIFECYCLE) {
-      try {
-        JSONObject value = new JSONObject(content);
-        JSONObject previous = new JSONObject(readOverride(slot));
-        if (slot == 1) sessionOverride = content;
-        else if (slot == 0)
-          atomicWrite(new File(home(), "override.json"), content.getBytes(StandardCharsets.UTF_8));
-        else throw new IllegalArgumentException("invalid override slot");
-        JSONObject patch = new JSONObject();
-        JSONObject persist = new JSONObject(readOverride(0)),
-            session = new JSONObject(readOverride(1));
-        for (String key : new String[] {"mode", "log-level"}) {
-          if (!value.has(key) && !previous.has(key)) continue;
-          Object selected = key.equals("mode") ? profileMode : profileLogLevel;
-          if (persist.has(key) && !persist.isNull(key)) selected = persist.get(key);
-          if (session.has(key) && !session.isNull(key)) selected = session.get(key);
-          patch.put(key, selected);
-        }
-        if (patch.length() > 0 && NativeBridge.isRunning())
-          call("PATCH", "/configs", patch.toString());
-      } catch (Exception e) {
-        throw failure(e);
-      }
-    }
-  }
-
-  public static void clearOverride(int slot) {
-    writeOverride(slot, "{}");
+  /** Takes effect on the next profile load. */
+  public static void writeSessionOverride(String content) throws Exception {
+    new JSONObject(content);
+    sessionOverride = content;
   }
 
   static void atomicWrite(File file, byte[] bytes) throws Exception {
@@ -357,12 +327,11 @@ public final class Libclash {
     }
   }
 
-  public static String queryTunnelState() {
+  public static String queryMode() {
     try {
-      return object("mode", new JSONObject(call("GET", "/configs", "")).getString("mode"))
-          .toString();
+      return new JSONObject(get("/configs")).getString("mode");
     } catch (Exception e) {
-      return error(e);
+      throw failure(e);
     }
   }
 
@@ -372,14 +341,6 @@ public final class Libclash {
 
   public static String queryConnections() {
     return get("/connections");
-  }
-
-  public static int queryConnectionCount() {
-    try {
-      return new JSONObject(queryConnections()).getJSONArray("connections").length();
-    } catch (Exception e) {
-      return 0;
-    }
   }
 
   public static void closeAllConnections() {
@@ -394,18 +355,14 @@ public final class Libclash {
           call("DELETE", "/connections/" + encoded(id), "");
           return true;
         }
-    } catch (Exception ignored) {
+      return false;
+    } catch (Exception e) {
+      throw failure(e);
     }
-    return false;
   }
 
-  public static boolean patchSelector(String selector, String name) {
-    try {
-      call("PUT", "/proxies/" + encoded(selector), object("name", name).toString());
-      return true;
-    } catch (Exception e) {
-      return false;
-    }
+  public static void patchSelector(String selector, String name) throws Exception {
+    call("PUT", "/proxies/" + encoded(selector), object("name", name).toString());
   }
 
   private static String delay(String path, String url, int timeout, String status) {
@@ -413,21 +370,21 @@ public final class Libclash {
         path + "?url=" + encoded(url) + "&timeout=" + timeout + "&expected=" + encoded(status));
   }
 
-  public static String queryProxyDelay(String name, String url, int timeout, String status) {
-    return delay("/proxies/" + encoded(name) + "/delay", url, timeout, status);
+  public static int queryProxyDelay(String name, String url, int timeout, String status)
+      throws Exception {
+    return new JSONObject(delay("/proxies/" + encoded(name) + "/delay", url, timeout, status))
+        .getInt("delay");
   }
 
-  public static String queryGroupDelay(String name, String url, int timeout, String status) {
+  public static String queryGroupDelay(String name, String url, int timeout, String status)
+      throws Exception {
     return delay("/group/" + encoded(name) + "/delay", url, timeout, status);
   }
 
-  public static String queryProviderProxyDelay(
-      String provider, String name, String url, int timeout, String status) {
-    return delay(
-        "/providers/proxies/" + encoded(provider) + "/" + encoded(name) + "/healthcheck",
-        url,
-        timeout,
-        status);
+  public static int queryProviderProxyDelay(
+      String provider, String name, String url, int timeout, String status) throws Exception {
+    String path = "/providers/proxies/" + encoded(provider) + "/" + encoded(name) + "/healthcheck";
+    return new JSONObject(delay(path, url, timeout, status)).getInt("delay");
   }
 
   private static String providerPath(String kind) {
@@ -436,7 +393,7 @@ public final class Libclash {
     throw new IllegalArgumentException("invalid provider type");
   }
 
-  private static JSONObject provider(JSONObject value, String name, String kind) throws Exception {
+  private static void providerMetadata(JSONObject value, String name, String kind) throws Exception {
     value.put("name", name);
     value.put("type", kind);
     Object stamp = value.opt("updatedAt");
@@ -444,6 +401,11 @@ public final class Libclash {
         "updatedAt",
         stamp instanceof Number ? stamp : timestamp(stamp instanceof String ? (String) stamp : ""));
     if (!value.has("vehicleType")) value.put("vehicleType", "HTTP");
+  }
+
+  public static String queryProvider(String kind, String name) throws Exception {
+    JSONObject value = new JSONObject(get(providerPath(kind) + "/" + encoded(name)));
+    providerMetadata(value, name, kind);
     JSONArray proxies = value.optJSONArray("proxies");
     if (proxies != null) {
       proxies =
@@ -462,7 +424,7 @@ public final class Libclash {
       }
     }
     if (!value.has("testUrl")) value.put("testUrl", value.optString("healthCheckUrl"));
-    return value;
+    return value.toString();
   }
 
   public static String queryProviders() {
@@ -470,11 +432,12 @@ public final class Libclash {
       JSONArray result = new JSONArray();
       for (String kind : new String[] {"Proxy", "Rule"}) {
         JSONObject map =
-            new JSONObject(call("GET", providerPath(kind), "")).getJSONObject("providers");
+            new JSONObject(get(providerPath(kind))).getJSONObject("providers");
         Iterator<String> keys = map.keys();
         while (keys.hasNext()) {
           String name = keys.next();
-          JSONObject p = provider(map.getJSONObject(name), name, kind);
+          JSONObject p = map.getJSONObject(name);
+          providerMetadata(p, name, kind);
           if (!p.optString("vehicleType").equals("Compatible"))
             result.put(
                 object(
@@ -494,27 +457,17 @@ public final class Libclash {
     }
   }
 
-  public static String queryProvider(String kind, String name) {
-    try {
-      return provider(
-              new JSONObject(call("GET", providerPath(kind) + "/" + encoded(name), "")), name, kind)
-          .toString();
-    } catch (Exception e) {
-      return error(e);
-    }
-  }
-
   public static void updateProvider(Completion callback, String kind, String name)
       throws Exception {
     complete(callback, () -> call("PUT", providerPath(kind) + "/" + encoded(name), ""));
   }
 
   public static String queryAutoSwitch() {
-    return NativeBridge.queryAutoSwitch();
+    return get("/asterisk/auto-switch");
   }
 
   public static void patchAutoSwitch(String settings) throws Exception {
-    NativeBridge.patchAutoSwitch(settings);
+    call("PATCH", "/asterisk/auto-switch", settings);
   }
 
   public static Traffic queryTrafficTotal() {
@@ -522,7 +475,7 @@ public final class Libclash {
       JSONObject value = new JSONObject(NativeBridge.traffic());
       return new Traffic(value.getLong("uploadTotal"), value.getLong("downloadTotal"));
     } catch (Exception e) {
-      return new Traffic();
+      throw failure(e);
     }
   }
 
@@ -592,29 +545,33 @@ public final class Libclash {
     LOGS.remove(subscription);
   }
 
-  public static boolean supportsSubscriptionRequestHeaders() {
-    return true;
-  }
-
+  /** Sets the key for runtime loads and providers. Profile preparation uses its own key. */
   public static void setAgeSecretKey(String key) {
     nativeCall("setKeys", object("keys", key));
   }
 
-  public static boolean veritySecretKeys(String keys) {
+  public static boolean validateAgeKeys(String keys) {
     return (Boolean) nativeCall("validKeys", object("keys", keys));
   }
 
   public static String decryptAge(String content, String keys) throws Exception {
-    return (String) nativeCall("decrypt", object("content", content, "keys", keys));
+    return decryptAge(content.getBytes(StandardCharsets.UTF_8), keys);
   }
 
-  public static void fetchAndValid(
+  static String decryptAge(byte[] bytes, String keys) {
+    return (String)
+        nativeCall(
+            "decrypt",
+            object("content", java.util.Base64.getEncoder().encodeToString(bytes), "keys", keys));
+  }
+
+  public static void prepareProfile(
       FetchCallback callback, long taskID, String path, String url, String optionsJSON)
       throws Exception {
     Subscription.fetch(callback, taskID, path, url, optionsJSON);
   }
 
-  public static void cancelFetch(long taskID) {
+  public static void cancelProfilePreparation(long taskID) {
     Subscription.cancel(taskID);
   }
 }

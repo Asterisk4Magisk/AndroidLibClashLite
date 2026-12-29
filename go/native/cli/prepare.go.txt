@@ -1,0 +1,61 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/metacubex/mihomo/component/age"
+	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/log"
+)
+
+// Called only from the CLI. Never install a candidate into the app's live tunnel.
+func prepareProviders(home string) error {
+	log.SetLevel(log.SILENT)
+	C.SetHomeDir(home)
+	if key := os.Getenv("CLASH_AGE_SECRET_KEY"); key != "" {
+		age.SetGlobalSecretKeys(key)
+	}
+	cfg, err := executor.ParseWithPath(filepath.Join(home, "config.yaml"))
+	if err != nil {
+		return err
+	}
+	executor.PrepareProviderRouting(cfg)
+	// META orders providers by their dependencies. No remote fetch happens
+	// during parsing, so a cache hit or retry follows exactly the same path.
+	order, err := os.ReadFile(filepath.Join(home, "providers.json"))
+	if err != nil {
+		return err
+	}
+	var providers []struct{ Kind, Name string }
+	if err := json.Unmarshal(order, &providers); err != nil {
+		return err
+	}
+	for _, item := range providers {
+		var provider P.Provider
+		switch item.Kind {
+		case "Proxy":
+			provider = cfg.Providers[item.Name]
+		case "Rule":
+			provider = cfg.RuleProviders[item.Name]
+		default:
+			return fmt.Errorf("unknown provider kind %q", item.Kind)
+		}
+		failure := ""
+		if provider == nil {
+			failure = "unavailable"
+		} else if err := provider.Initial(); err != nil {
+			failure = err.Error()
+		}
+		event, _ := json.Marshal(map[string]string{"kind": item.Kind, "name": item.Name, "error": failure})
+		fmt.Printf("provider\t%s\n", event)
+	}
+	return nil
+}

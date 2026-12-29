@@ -1,0 +1,18 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package lru
+
+import "time"
+
+// Peek reads a live entry without moving it or expiring it from the cache.
+func (c *LruCache[K, V]) Peek(key K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el := c.cache[key]
+	if el == nil || (!c.staleReturn && c.maxAge > 0 && el.Value.expires <= time.Now().Unix()) {
+		var zero V
+		return zero, false
+	}
+	return el.Value.value, true
+}

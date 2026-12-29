@@ -4,6 +4,7 @@
 package tunnel
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/dlclark/regexp2"
@@ -28,39 +29,22 @@ func QueryProxies() map[string]C.Proxy {
 	return tunnel.Proxies()
 }
 
-func PatchSelector(selector, name string) bool {
+func PatchSelector(selector, name string) error {
 	p := tunnel.Proxies()[selector]
-
 	if p == nil {
-		log.Warnln("Patch selector `%s`: not found", selector)
-
-		return false
+		return fmt.Errorf("selector %q not found", selector)
 	}
-
-	g, ok := p.Adapter().(outboundgroup.ProxyGroup)
+	s, ok := p.Adapter().(outboundgroup.SelectAble)
 	if !ok {
-		log.Warnln("Patch selector `%s`: invalid type %s", selector, p.Type().String())
-
-		return false
+		return fmt.Errorf("proxy %q is not selectable", selector)
 	}
-
-	s, ok := g.(outboundgroup.SelectAble)
-	if !ok {
-		log.Warnln("Patch selector `%s`: invalid type %s", selector, p.Type().String())
-
-		return false
-	}
-
 	if err := s.Set(name); err != nil {
-		log.Warnln("Patch selector `%s`: %s", selector, err.Error())
-		return false
+		return err
 	}
 
 	cachefile.Cache().SetSelected(p.Name(), name)
-
 	log.Infoln("Patch selector %s -> %s", selector, name)
-
-	return true
+	return nil
 }
 
 func convertProxies(proxies []C.Proxy, uiSubtitlePattern *regexp2.Regexp) []*Proxy {

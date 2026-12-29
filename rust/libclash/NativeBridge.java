@@ -23,8 +23,6 @@ final class NativeBridge {
    */
   static native void notifyDnsChanged(String dnsList);
 
-  static native String coreVersion();
-
   /** JSON describing the capabilities of this binding, not a claim of Mihomo parity. */
   static native String capabilities();
 
@@ -41,8 +39,6 @@ final class NativeBridge {
 
   /** Stop TUN, listeners, connections and worker tasks before releasing callbacks. */
   static native void stop();
-
-  static native boolean isRunning();
 
   /** DNS IP CSV; empty disables hijacking, 0.0.0.0 hijacks every destination. */
   static native void startTunWithDns(int fd, String dns, int mtu, TunInterface callback);
@@ -64,13 +60,4 @@ final class NativeBridge {
 
   /** Nonblocking drain of log messages as a JSON array, oldest first. */
   static native String readLogs();
-
-  /** Same state JSON as GET /asterisk/auto-switch. */
-  static native String queryAutoSwitch();
-
-  /** Replace auto-switch settings until stop; survives PUT /configs reloads. */
-  static native void patchAutoSwitch(String settingsJSON);
-
-  /** Parse and build with meow in offline validation mode. No listeners are started. */
-  static native void validate(String home, String baseDirectory, byte[] config);
 }

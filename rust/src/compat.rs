@@ -38,11 +38,10 @@ pub fn command(operation: &str, input: &str) -> Result<String> {
             &STANDARD.decode(text("content"))?,
             Path::new(text("base")),
             Path::new(text("home")),
-            text("persist"),
             text("session"),
         )?,
         "decrypt" => json!(String::from_utf8(crate::profile::decrypt(
-            text("content").as_bytes(),
+            &STANDARD.decode(text("content"))?,
             text("keys")
         )?)?),
         "validKeys" => json!(crate::profile::valid_keys(text("keys"))),

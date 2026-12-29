@@ -37,6 +37,12 @@ fn api(method: &str, path: &str, body: &str) -> serde_json::Value {
     serde_json::from_str(&engine::request(method, path, body).unwrap()).unwrap()
 }
 
+fn auto_switch_state() -> serde_json::Value {
+    let response = api("GET", "/asterisk/auto-switch", "");
+    assert_eq!(response["status"], 200);
+    serde_json::from_str(response["body"].as_str().unwrap()).unwrap()
+}
+
 #[test]
 fn proxy_group_order_survives_reload_and_saved_selection() {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -244,7 +250,10 @@ fn listener_reload_and_failed_reload_restore_previous_session() {
     let _cleanup = Cleanup(path.clone());
     let home = path.to_str().unwrap();
     engine::start(home, home, b"rules: ['MATCH,DIRECT']", None).unwrap();
-    engine::patch_auto_switch(r#"{"interval":55}"#).unwrap();
+    assert_eq!(
+        api("PATCH", "/asterisk/auto-switch", r#"{"interval":55}"#)["status"],
+        204
+    );
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -262,8 +271,7 @@ fn listener_reload_and_failed_reload_restore_previous_session() {
     .is_err());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
     assert_eq!(api("GET", "/version", "")["status"], 200);
-    let state: serde_json::Value =
-        serde_json::from_str(&engine::query_auto_switch().unwrap()).unwrap();
+    let state = auto_switch_state();
     assert_eq!(state["source"], "control");
     assert_eq!(state["settings"]["interval"], 55);
 }
@@ -413,13 +421,8 @@ fn autoswitch_api_reload_save_and_new_session() {
         Some(backing.to_str().unwrap().into()),
     )
     .unwrap();
-    let query = || -> serde_json::Value {
-        serde_json::from_str(&engine::query_auto_switch().unwrap()).unwrap()
-    };
-    assert_eq!(query()["source"], "config");
-    assert_eq!(query()["settings"]["interval"], 20);
-    let response = api("GET", "/asterisk/auto-switch", "");
-    assert_eq!(response["status"], 200);
+    assert_eq!(auto_switch_state()["source"], "config");
+    assert_eq!(auto_switch_state()["settings"]["interval"], 20);
     for body in [
         r#"{"enable":true}"#,
         r#"{"preferred-filter":"("}"#,
@@ -451,9 +454,9 @@ fn autoswitch_api_reload_save_and_new_session() {
     let reload = profile.replace("interval: 20", "interval: 40");
     let body = serde_json::json!({"payload": STANDARD.encode(&reload)}).to_string();
     assert_eq!(api("PUT", "/configs", &body)["status"], 204);
-    assert_eq!(query()["source"], "control");
-    assert_eq!(query()["settings"]["interval"], 60);
-    assert_eq!(query()["settings"]["expected-delay"], 150);
+    assert_eq!(auto_switch_state()["source"], "control");
+    assert_eq!(auto_switch_state()["settings"]["interval"], 60);
+    assert_eq!(auto_switch_state()["settings"]["expected-delay"], 150);
     let bad = serde_json::json!({"payload": STANDARD.encode("tun: {enable: true}")}).to_string();
     assert_eq!(api("PUT", "/configs", &bad)["status"], 400);
     assert_eq!(api("POST", "/api/config/save", "")["status"], 200);
@@ -463,8 +466,11 @@ fn autoswitch_api_reload_save_and_new_session() {
     assert!(path.join("config.yaml.bak").is_file());
     engine::stop();
     engine::start(home, home, &saved, Some(backing.to_str().unwrap().into())).unwrap();
-    assert_eq!(query()["source"], "config");
-    assert_eq!(query()["settings"]["interval"], 40);
-    engine::patch_auto_switch(r#"{"interval":55}"#).unwrap();
-    assert_eq!(query()["settings"]["interval"], 55);
+    assert_eq!(auto_switch_state()["source"], "config");
+    assert_eq!(auto_switch_state()["settings"]["interval"], 40);
+    assert_eq!(
+        api("PATCH", "/asterisk/auto-switch", r#"{"interval":55}"#)["status"],
+        204
+    );
+    assert_eq!(auto_switch_state()["settings"]["interval"], 55);
 }

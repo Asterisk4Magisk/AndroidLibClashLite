@@ -173,45 +173,28 @@ fn start_inner(
     result
 }
 
-async fn start_config(
-    home: &Path,
-    config: Config,
-    backing: Option<(String, [u8; 32])>,
-    settings: crate::autoswitch::Settings,
-    reload_state: Option<crate::autoswitch::ReloadState>,
-    controller_unix: Option<String>,
-    flow_tokens: std::collections::HashMap<String, String>,
-) -> Result<Session> {
+// Both import and startup need outbound routing, but only a session owns
+// listeners, background tasks and health checks.
+fn install_routing(config: &mut Config) -> Tunnel {
     meow_common::set_host_resolver(Arc::new(
         meow_dns::ResolverHostHook::new_with_proxy_resolver(
             Arc::clone(&config.dns.resolver),
             config.dns.proxy_resolver.clone(),
         ),
     ));
-    meow_common::logbook::apply(config.general.logbook);
-    // Set this before group and provider checks start, including on JNI reload.
-    meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
-    let _ = meow_api::log_stream::reload_log_level(&config.general.log_level);
-    let tunnel =
-        Tunnel::new_with_policy(Arc::clone(&config.dns.resolver_slot), config.direct_policy);
-    tunnel.set_selection_backing(Arc::clone(&config.selection));
+    let tunnel = Tunnel::new_with_policy(
+        Arc::clone(&config.dns.resolver_slot),
+        config.direct_policy.clone(),
+    );
     tunnel.set_dns_outbound_cell(Arc::clone(&config.provider_dns_cell));
     tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
     tunnel.set_mode(config.general.mode);
-    tunnel.set_process_lookup_mode(config.general.find_process_mode);
-    let dns_tunnel = tunnel.clone();
-    meow_dns::events::start_collection(move || {
-        dns_tunnel.process_lookup_mode() != meow_common::ProcessLookupMode::Off
-    });
-    tunnel.set_connection_notes(config.general.connection_notes);
-    tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
     tunnel.update_routing(
-        config.proxies,
-        config.rules,
-        config.sub_rules,
-        config.dialer_registry,
+        std::mem::take(&mut config.proxies),
+        std::mem::take(&mut config.rules),
+        std::mem::take(&mut config.sub_rules),
+        config.dialer_registry.clone(),
     );
-    tunnel.spawn_background_tasks();
     if let Some(cell) = &config.dns.respect_rules_cell {
         meow_tunnel::rules_dialer::publish(
             cell,
@@ -219,6 +202,32 @@ async fn start_config(
             config.dns.respect_rules_bootstrap.clone(),
         );
     }
+    tunnel
+}
+
+async fn start_config(
+    home: &Path,
+    mut config: Config,
+    backing: Option<(String, [u8; 32])>,
+    settings: crate::autoswitch::Settings,
+    reload_state: Option<crate::autoswitch::ReloadState>,
+    controller_unix: Option<String>,
+    flow_tokens: std::collections::HashMap<String, String>,
+) -> Result<Session> {
+    meow_common::logbook::apply(config.general.logbook);
+    // Set this before group and provider checks start, including on JNI reload.
+    meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
+    let _ = meow_api::log_stream::reload_log_level(&config.general.log_level);
+    let tunnel = install_routing(&mut config);
+    tunnel.set_selection_backing(Arc::clone(&config.selection));
+    tunnel.set_process_lookup_mode(config.general.find_process_mode);
+    let dns_tunnel = tunnel.clone();
+    meow_dns::events::start_collection(move || {
+        dns_tunnel.process_lookup_mode() != meow_common::ProcessLookupMode::Off
+    });
+    tunnel.set_connection_notes(config.general.connection_notes);
+    tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
+    tunnel.spawn_background_tasks();
     tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
     ));
@@ -506,26 +515,50 @@ pub fn traffic() -> Result<String> {
     Ok(serde_json::json!({"uploadTotal": upload, "downloadTotal": download}).to_string())
 }
 
-pub fn query_auto_switch() -> Result<String> {
-    let service = SESSION
-        .lock()
-        .as_ref()
-        .map(|s| s.autoswitch.clone())
-        .context("meow is not running")?;
-    Ok(service.snapshot().to_string())
+async fn build_offline(raw: RawConfig, base: &Path) -> Result<Config> {
+    meow_config::set_offline_validate(true);
+    let result = meow_config::build_config(raw, Some(base)).await;
+    meow_config::set_offline_validate(false);
+    result
 }
 
-pub fn patch_auto_switch(json: &str) -> Result<()> {
-    let settings = serde_json::from_str(json)?;
-    let service = SESSION
-        .lock()
-        .as_ref()
-        .map(|s| s.autoswitch.clone())
-        .context("meow is not running")?;
-    crate::get_runtime().block_on(async {
-        let _mutation = service.mutations.lock().await;
-        service.patch(settings).await
-    })
+// One-shot import child. The offline build registers empty remote providers
+// without racing the network against the publication of their proxy groups.
+pub(crate) fn prepare_providers(home: &Path, bytes: &[u8]) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        kind: String,
+        name: String,
+    }
+    let order: Vec<Item> = serde_json::from_slice(&std::fs::read(home.join("providers.json"))?)?;
+    let (raw, _, _) = parse(bytes)?;
+    meow_common::set_home_dir(home.to_path_buf());
+    let result = crate::get_runtime().block_on(async {
+        let mut config = build_offline(raw, home).await?;
+        let _tunnel = install_routing(&mut config);
+        for Item { kind, name } in order {
+            let loaded = match kind.as_str() {
+                "Proxy" => match config.proxy_providers.get(&name) {
+                    Some(p) if p.has_content() || p.load_from_cache().await => Ok(()),
+                    Some(p) => p.refresh().await,
+                    None => Err("unavailable".into()),
+                },
+                "Rule" => match config.rule_providers.get(&name) {
+                    Some(p) if p.has_content() => Ok(()),
+                    Some(p) => p.refresh().await.map_err(|e| format!("{e:#}")),
+                    None => Err("unavailable".into()),
+                },
+                _ => bail!("unknown provider kind"),
+            };
+            let event = serde_json::json!({
+                "kind": kind, "name": name, "error": loaded.err().unwrap_or_default()
+            });
+            println!("provider\t{event}");
+        }
+        Ok(())
+    });
+    crate::drop_runtime();
+    result
 }
 
 pub fn validate(home: &str, base: &str, bytes: &[u8]) -> Result<()> {
@@ -537,13 +570,11 @@ pub fn validate(home: &str, base: &str, bytes: &[u8]) -> Result<()> {
     }
     let (raw, _, _) = parse(bytes)?;
     meow_common::set_home_dir(PathBuf::from(home));
-    meow_config::set_offline_validate(true);
     let result = crate::get_runtime().block_on(async {
-        let config = meow_config::build_config(raw, Some(Path::new(base))).await?;
+        let config = build_offline(raw, Path::new(base)).await?;
         meow_api::ensure_listeners_supported(&config.listeners.named, crate::listeners::supported)?;
         Ok(())
     });
     crate::drop_runtime();
-    meow_config::set_offline_validate(false);
     result
 }

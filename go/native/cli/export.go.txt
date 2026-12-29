@@ -37,6 +37,12 @@ func AndroidMihomoCLI_v1(argc C.int, argv **C.char, stdoutFD, stderrFD C.int) C.
 	for i, arg := range args {
 		os.Args[i] = C.GoString(arg)
 	}
+	if len(os.Args) == 3 && os.Args[1] == "--prepare-providers" {
+		if err := prepareProviders(os.Args[2]); err != nil {
+			return 1
+		}
+		return 0
+	}
 	initMihomoCLI()
 	mihomoCLIMain()
 	return C.int(systemdns.ExitCode())

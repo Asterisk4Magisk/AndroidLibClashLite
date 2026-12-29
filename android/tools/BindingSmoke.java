@@ -43,8 +43,7 @@ public final class BindingSmoke {
     try (java.net.ServerSocket free = new java.net.ServerSocket(0)) {
       port = free.getLocalPort();
     }
-    Libclash.writeOverride(
-        1,
+    Libclash.writeSessionOverride(
         new JSONObject()
             .put("external-controller", "127.0.0.1:" + port)
             .put("secret", "binding-test")
@@ -88,7 +87,7 @@ public final class BindingSmoke {
       }
     }
     System.out.println(
-        "BINDING_SMOKE_OK " + capabilities.getString("core") + " " + Libclash.coreVersion());
+        "BINDING_SMOKE_OK " + capabilities.getString("core") + " " + capabilities.getString("version"));
     System.exit(0);
   }
 }

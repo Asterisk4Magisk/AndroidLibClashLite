@@ -1,0 +1,29 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package provider
+
+import (
+	"os"
+
+	"github.com/metacubex/mihomo/component/profile/cachefile"
+	P "github.com/metacubex/mihomo/constant/provider"
+)
+
+const usageSuffix = ".subscription-userinfo"
+
+// A cache hit has no HTTP response. Prefer the usage saved with this file
+// over a database entry from a different profile with the same provider name.
+func (pp *proxySetProvider) subscriptionUsage(cache *cachefile.CacheFile) string {
+	if pp.VehicleType() == P.HTTP && pp.subscriptionInfo == nil {
+		if info, err := os.ReadFile(pp.Vehicle().Path() + usageSuffix); err == nil {
+			return string(info)
+		}
+	}
+	return cache.GetSubscriptionInfo(pp.Name())
+}
+
+func saveSubscriptionUsage(cache *cachefile.CacheFile, name, path, info string) {
+	_ = os.WriteFile(path+usageSuffix, []byte(info), 0600)
+	cache.SetSubscriptionInfo(name, info)
+}

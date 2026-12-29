@@ -1,0 +1,51 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package tunnel
+
+import (
+	"context"
+
+	"cfa/native/dnsevents"
+
+	C "github.com/metacubex/mihomo/constant"
+)
+
+func recordDNSEgress(ctx context.Context, adapter C.ProxyAdapter, connection C.Connection) {
+	if !dnsevents.TrackingEgress(ctx) {
+		return
+	}
+	name := connection.Chains().Last()
+	if name == "" {
+		return
+	}
+	if name != adapter.Name() {
+		configMux.RLock()
+		leaf := proxies[name]
+		provider := providers[connection.ProviderChains().Last()]
+		configMux.RUnlock()
+		if provider != nil {
+			leaf = nil
+			for _, candidate := range provider.Proxies() {
+				if candidate.Name() == name {
+					leaf = candidate
+					break
+				}
+			}
+		}
+		if leaf == nil {
+			dnsevents.SetEgress(ctx, "", name)
+			return
+		}
+		adapter = leaf
+	}
+	kind := adapter.Type()
+	switch kind {
+	case C.Direct:
+		dnsevents.SetEgress(ctx, "direct", name)
+	case C.Selector, C.Fallback, C.LoadBalance, C.URLTest, C.Compatible, C.Dns, C.Reject, C.RejectDrop, C.Pass:
+		// No identifiable network egress.
+	default:
+		dnsevents.SetEgress(ctx, "proxy", name)
+	}
+}

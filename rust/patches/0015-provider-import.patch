@@ -1,0 +1,63 @@
+--- a/crates/meow-config/src/proxy_provider.rs
++++ b/crates/meow-config/src/proxy_provider.rs
+@@ -1106,5 +1106,5 @@
+     /// Whether any payload generation has been committed — from the remote
+     /// or from the on-disk cache.
+-    fn has_content(&self) -> bool {
++    pub fn has_content(&self) -> bool {
+         self.content_hash.lock().is_some()
+     }
+@@ -1120,4 +1120,4 @@
+     /// feed nor keeps a stale generation past that first refetch.
+-    async fn load_from_cache(&self) -> bool {
++    pub async fn load_from_cache(&self) -> bool {
+         let Vehicle::Http {
+             cache_path: Some(path),
+@@ -2116,7 +2116,16 @@
+             // subscription can't hang validation (the provider registers
+             // empty, exactly as a transient fetch failure would leave it).
+         } else if provider.load_from_cache().await {
+-            provider.background_pending.store(true, Ordering::Relaxed);
++            let updated = provider.updated_at_secs();
++            let modified = UNIX_EPOCH.checked_add(Duration::from_secs(updated));
++            if updated == 0
++                || crate::rule_provider::cache_needs_revalidation(
++                    modified,
++                    raw.interval.unwrap_or(0),
++                )
++            {
++                provider.background_pending.store(true, Ordering::Relaxed);
++            }
+         } else {
+             let fetching = Arc::clone(&provider);
+             fetches.push((
+--- a/crates/meow-config/src/rule_provider.rs
++++ b/crates/meow-config/src/rule_provider.rs
+@@ -717,6 +717,10 @@
+         });
+     }
+ 
++    pub fn has_content(&self) -> bool {
++        self.filled.load(Ordering::Relaxed)
++    }
++
+     fn owe(&self, owed: InitialFetch) {
+         *self.initial_fetch.lock() = owed;
+     }
+@@ -1296,13 +1300,10 @@
+     format!("offline validation: no cached payload for rule provider {url}")
+ }
+ 
+-/// Whether a cache the load served needs a background refetch: always
+-/// without an `interval` (nothing else would ever update it), otherwise once
+-/// it is at least `interval` old — mihomo's fetcher refetches a stale local
+-/// file at startup the same way. An unknown age counts as stale.
++/// Revalidate stale caches. With no interval, refresh is manual.
+-fn cache_needs_revalidation(modified: Option<SystemTime>, interval: u64) -> bool {
++pub(crate) fn cache_needs_revalidation(modified: Option<SystemTime>, interval: u64) -> bool {
+     if interval == 0 {
+-        return true;
++        return false;
+     }
+     modified.is_none_or(|m| {
+         SystemTime::now()

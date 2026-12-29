@@ -8,7 +8,6 @@ package libclash
 
 import (
 	"errors"
-	"runtime"
 	"runtime/debug"
 	"sync"
 
@@ -19,8 +18,6 @@ import (
 	"cfa/native/dnsevents"
 	"cfa/native/profilecache"
 	"cfa/native/tunnel"
-
-	"github.com/metacubex/mihomo/constant"
 )
 
 // ContentResolver opens content:// URIs. Return a detached, owned file descriptor;
@@ -51,8 +48,6 @@ func Init(home, appVersion string, sdkVersion int32, resolver ContentResolver) e
 	return nil
 }
 
-func CoreVersion() string { return constant.Version }
-
 // NotifyInstalledAppsChanged replaces the UID/package mapping used by Android
 // PROCESS-NAME rules. Entries use the form "10001:com.example.app,10002:...".
 func NotifyInstalledAppsChanged(uidList string) {
@@ -62,10 +57,11 @@ func NotifyInstalledAppsChanged(uidList string) {
 func Reset() {
 	dnsevents.StopCollection()
 	autoswitch.ClearOverride()
+	config.ResetSessionOverride()
+	SetAgeSecretKey("")
 	config.LoadDefault()
 	tunnel.ResetStatistic()
 	tunnel.CloseAllConnections()
 	profilecache.Reset()
-	runtime.GC()
 	debug.FreeOSMemory()
 }

@@ -22,8 +22,7 @@ pub fn decrypt(bytes: &[u8], keys: &str) -> Result<Vec<u8>> {
     {
         return Ok(bytes.to_vec());
     }
-    let combined = format!("{keys}\n{}", AGE_KEYS.read());
-    let identities = age::IdentityFile::from_buffer(combined.as_bytes())?.into_identities()?;
+    let identities = age::IdentityFile::from_buffer(keys.as_bytes())?.into_identities()?;
     let decryptor = age::Decryptor::new(age::armor::ArmoredReader::new(bytes))?;
     let mut reader = decryptor.decrypt(
         identities
@@ -67,7 +66,7 @@ pub fn decode_core(bytes: &[u8]) -> Result<(Value, Option<String>)> {
 pub fn decode_with_diagnostics(
     bytes: &[u8],
 ) -> Result<(Value, Vec<crate::compatibility::Diagnostic>)> {
-    let bytes = decrypt(bytes, "")?;
+    let bytes = decrypt(bytes, &AGE_KEYS.read())?;
     let mut value: Value =
         serde_yaml::from_str(std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}'))?;
     value.apply_merge()?;
@@ -136,31 +135,14 @@ fn merge(target: &mut Value, patch: Value) {
         }
     }
 }
-pub fn prepare(
-    bytes: &[u8],
-    base: &Path,
-    home: &Path,
-    persist: &str,
-    session: &str,
-) -> Result<serde_json::Value> {
+pub fn prepare(bytes: &[u8], base: &Path, home: &Path, session: &str) -> Result<serde_json::Value> {
     anyhow::ensure!(
         base.is_absolute() && home.is_absolute(),
         "profile and home paths must be absolute"
     );
     let mut value = decode(bytes)?;
-    let profile_mode = value
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("rule")
-        .to_owned();
-    let profile_log = value
-        .get("log-level")
-        .and_then(Value::as_str)
-        .unwrap_or("info")
-        .to_owned();
     value["external-controller"] = Value::Null;
     value["external-controller-tls"] = Value::Null;
-    merge(&mut value, serde_yaml::from_str(persist)?);
     merge(&mut value, serde_yaml::from_str(session)?);
     value = decode(serde_yaml::to_string(&value)?.as_bytes())?;
     value["interface-name"] = "".into();
@@ -253,7 +235,7 @@ pub fn prepare(
         }
     }
     Ok(
-        serde_json::json!({"yaml":serde_yaml::to_string(&value)?,"providers":providers,"profileMode":profile_mode,"profileLogLevel":profile_log,
+        serde_json::json!({"yaml":serde_yaml::to_string(&value)?,"providers":providers,
             "subtitlePattern":value.get("clash-for-android").and_then(|v| v.get("ui-subtitle-pattern")).and_then(Value::as_str).unwrap_or("")}),
     )
 }
@@ -302,8 +284,7 @@ mod tests {
             raw,
             directory.path(),
             directory.path(),
-            r#"{"mode":"direct","dns":{"enable":true,"nameserver":["1.1.1.1"]}}"#,
-            r#"{"mode":"global","clash-for-android":{"append-system-dns":true}}"#,
+            r#"{"mode":"global","dns":{"enable":true,"nameserver":["1.1.1.1"]},"clash-for-android":{"append-system-dns":true}}"#,
         )
         .unwrap();
         let value: Value = serde_yaml::from_str(result["yaml"].as_str().unwrap()).unwrap();
@@ -313,14 +294,7 @@ mod tests {
         assert_eq!(value["dns"]["store-fake-ip"], false);
         assert!(Path::new(result["providers"][0]["path"].as_str().unwrap())
             .starts_with(directory.path().join("providers")));
-        let defaults = prepare(
-            b"mode: rule\n",
-            directory.path(),
-            directory.path(),
-            "{}",
-            "{}",
-        )
-        .unwrap();
+        let defaults = prepare(b"mode: rule\n", directory.path(), directory.path(), "{}").unwrap();
         let defaults: Value = serde_yaml::from_str(defaults["yaml"].as_str().unwrap()).unwrap();
         assert_eq!(defaults["dns"]["fake-ip-range"], "28.0.0.0/8");
         assert_eq!(

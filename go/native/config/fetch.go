@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,18 +12,18 @@ import (
 	U "net/url"
 	"os"
 	P "path"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"cfa/native/app"
-
 	"cfa/native/subscription"
 	A "github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/proxydialer"
+	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	RB "github.com/metacubex/mihomo/rules/bundle"
 )
@@ -34,11 +35,12 @@ type FetchProxy struct {
 	Password string `json:"password"`
 }
 
-type FetchOptions struct {
-	Force          bool              `json:"force"`
-	UserAgent      string            `json:"userAgent"`
-	RequestHeaders map[string]string `json:"requestHeaders"`
-	Proxy          *FetchProxy       `json:"proxy"`
+type ProfileOptions struct {
+	AgeKey            string            `json:"ageKey"`
+	PrefetchProviders bool              `json:"prefetchProviders"`
+	UserAgent         string            `json:"userAgent"`
+	RequestHeaders    map[string]string `json:"requestHeaders"`
+	Proxy             *FetchProxy       `json:"proxy"`
 }
 
 type Status struct {
@@ -76,10 +78,6 @@ func openUrl(ctx context.Context, url string, userAgent string, requestHeaders m
 	}, nil
 }
 
-func openContent(url string) (io.ReadCloser, error) {
-	return app.OpenContent(url)
-}
-
 func fetch(ctx context.Context, url *U.URL, file string, userAgent string, requestHeaders map[string]string, requestDialer C.Dialer) (fetchHeader, error) {
 	if err := ctx.Err(); err != nil {
 		return fetchHeader{}, err
@@ -97,7 +95,7 @@ func fetch(ctx context.Context, url *U.URL, file string, userAgent string, reque
 	case "content":
 		// Descriptor acquisition is synchronous in the Android resolver API.
 		// Once acquired, closing the descriptor can interrupt a blocked read.
-		reader, err = openContent(url.String())
+		reader, err = app.OpenContent(url.String())
 	default:
 		err = fmt.Errorf("unsupported scheme %s of %s", url.Scheme, url)
 	}
@@ -116,29 +114,34 @@ func fetch(ctx context.Context, url *U.URL, file string, userAgent string, reque
 		defer stop()
 	}
 
-	err = writeFile(file, reader)
+	err = writeFile(requestCtx, file, reader)
 	if ctxErr := requestCtx.Err(); ctxErr != nil {
 		return header, ctxErr
 	}
 	return header, err
 }
 
-func writeFile(file string, reader io.Reader) error {
-	_ = os.MkdirAll(P.Dir(file), 0700)
-
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC|os.O_CREATE, 0600)
+func writeFile(ctx context.Context, file string, reader io.Reader) error {
+	dir := P.Dir(file)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".profile-*")
 	if err != nil {
 		return err
 	}
-
-	defer f.Close()
-
-	_, err = io.Copy(f, reader)
-	if err != nil {
-		_ = os.Remove(file)
+	defer os.Remove(tmp.Name())
+	_, err = io.Copy(tmp, reader)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
-
-	return err
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), file)
 }
 
 func parseProfileUpdateInterval(value string) (int64, bool) {
@@ -195,11 +198,11 @@ func reportSubscriptionInfo(header fetchHeader, reportStatus func(string)) {
 	reportStatus(string(bytes))
 }
 
-func FetchAndValid(
+func PrepareProfile(
 	ctx context.Context,
 	path string,
 	url string,
-	options FetchOptions,
+	options ProfileOptions,
 	reportStatus func(string),
 ) error {
 	requestDialer, err := options.requestDialer()
@@ -213,7 +216,7 @@ func FetchAndValid(
 	}
 	configPath := P.Join(path, "config.yaml")
 
-	if _, err := os.Stat(configPath); os.IsNotExist(err) || options.Force {
+	if url != "" {
 		url, err := U.Parse(url)
 		if err != nil {
 			return err
@@ -236,26 +239,26 @@ func FetchAndValid(
 		reportSubscriptionInfo(header, reportStatus)
 	}
 
-	defer runtime.GC()
-
-	statusBytes, _ := json.Marshal(&Status{
-		Action:      "Decrypting",
-		Args:        []string{},
-		Progress:    -1,
-		MaxProgress: -1,
-	})
-	reportStatus(string(statusBytes))
-
 	configData, err := os.ReadFile(configPath)
 	if err != nil {
 		return err
 	}
-	configData, err = DecryptBytes(configData)
-	if err != nil {
-		return err
+	if bytes.HasPrefix(configData, []byte(age.FileHeader)) {
+		statusBytes, _ := json.Marshal(&Status{
+			Action:      "Decrypting",
+			Args:        []string{},
+			Progress:    -1,
+			MaxProgress: -1,
+		})
+		reportStatus(string(statusBytes))
+
+		configData, err = DecryptBytes(configData, options.AgeKey)
+		if err != nil {
+			return err
+		}
 	}
 
-	statusBytes, _ = json.Marshal(&Status{
+	statusBytes, _ := json.Marshal(&Status{
 		Action:      "Verifying",
 		Args:        []string{},
 		Progress:    -1,
@@ -263,12 +266,12 @@ func FetchAndValid(
 	})
 	reportStatus(string(statusBytes))
 
-	rawCfg, err := UnmarshalAndPatchBytes(path, configData)
+	rawCfg, err := unmarshalAndPatchBytes(path, configData, "")
 	if err != nil {
 		return err
 	}
 
-	forEachProviders(rawCfg, func(index int, total int, name string, provider map[string]any, prefix string) {
+	prefetch := func(index int, total int, name string, provider map[string]any, prefix string) {
 		if err := ctx.Err(); err != nil {
 			return
 		}
@@ -281,77 +284,56 @@ func FetchAndValid(
 
 		reportStatus(string(bytes))
 
-		u, uok := provider["url"]
-		p, pok := provider["path"]
-
-		if !uok || !pok {
+		source, _ := provider["url"].(string)
+		path, _ := provider["path"].(string)
+		if source == "" || path == "" {
+			return
+		}
+		if _, err := os.Stat(path); err == nil {
 			return
 		}
 
-		us, uok := u.(string)
-		ps, pok := p.(string)
-
-		if !uok || !pok {
-			return
-		}
-
-		if _, err := os.Stat(ps); err == nil {
-			return
-		}
-
-		if prefix == RULES {
-			if pib, uok := provider["path-in-bundle"]; uok {
-				if pib, uok := pib.(string); uok && pib != "" {
-					// The core extracts files from the bundle, but CMFA fetches provider
-					// content during profile loading, so keep that observable behavior.
-					if file, err := RB.Open(pib); err == nil {
-						defer file.Close()
-						if err := writeFile(ps, file); err == nil {
-							return
-						}
-					}
+		if bundle, _ := provider["path-in-bundle"].(string); prefix == RULES && bundle != "" {
+			if file, err := RB.Open(bundle); err == nil {
+				defer file.Close()
+				if writeFile(ctx, path, file) == nil {
+					return
 				}
 			}
 		}
 
-		url, err := U.Parse(us)
+		url, err := U.Parse(source)
 		if err != nil {
 			return
 		}
 
 		// Match CMFA: provider prefetch is best-effort. Keep validating the
 		// configuration; Mihomo initializes and updates providers at runtime.
-		_, _ = fetch(ctx, url, ps, defaultUserAgent, nil, requestDialer)
-	})
+		header, err := fetch(ctx, url, path, defaultUserAgent, nil, requestDialer)
+		if err == nil && prefix == PROXIES && header.SubscriptionUserInfo != "" {
+			_ = writeFile(ctx, path+".subscription-userinfo", strings.NewReader(header.SubscriptionUserInfo))
+		}
+	}
+	// The import child honors each provider's proxy and headers.
+	if options.PrefetchProviders {
+		forEachProviders(rawCfg, prefetch)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	statusBytes, _ = json.Marshal(&Status{
-		Action:      "Verifying",
-		Args:        []string{},
-		Progress:    0xffff,
-		MaxProgress: 0xffff,
-	})
-
-	reportStatus(string(statusBytes))
 
 	// Validation creates a temporary DNS pool and never applies it. Keep that
 	// pool in memory so parsing cannot acquire the active runtime's cache.db.
 	rawCfg.Profile.StoreFakeIP = false
-	cfg, err := Parse(rawCfg)
+	cfg, err := config.ParseRawConfig(rawCfg)
 	if err != nil {
 		return err
 	}
-	defer destroyProviders(cfg)
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return nil
+	destroyProviders(cfg)
+	return ctx.Err()
 }
 
-func (options FetchOptions) requestDialer() (C.Dialer, error) {
+func (options ProfileOptions) requestDialer() (C.Dialer, error) {
 	if options.Proxy == nil {
 		return dialer.NewDialer(), nil
 	}

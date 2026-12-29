@@ -1,0 +1,64 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package outboundgroup
+
+import (
+	"context"
+	"errors"
+
+	C "github.com/metacubex/mihomo/constant"
+)
+
+var errProbeNoCandidates = errors.New("no active proxy candidates")
+
+type readOnlySelection struct{}
+
+type probeGroup interface {
+	C.ProxyAdapter
+	groupProxies(touch, cache bool) []C.Proxy
+}
+
+// Use the same selection algorithms as a real dial without committing a
+// selection, advancing round-robin, or updating sticky sessions.
+func probeCandidate(group probeGroup, metadata *C.Metadata) C.Proxy {
+	proxies := group.groupProxies(false, false)
+	if len(proxies) == 0 {
+		return nil
+	}
+	switch g := group.(type) {
+	case *Selector:
+		return g.selectFrom(proxies)
+	case *Fallback:
+		return g.findAliveFrom(proxies, false)
+	case *URLTest:
+		return g.fastFrom(proxies)
+	case *LoadBalance:
+		return g.strategyFn(proxies, metadata, false, readOnlySelection{})
+	}
+	return nil
+}
+
+func dialProbe(ctx context.Context, metadata *C.Metadata, group probeGroup) (C.Conn, error) {
+	proxy := probeCandidate(group, metadata)
+	if proxy == nil {
+		return nil, errProbeNoCandidates
+	}
+	conn, err := proxy.DialContext(ctx, metadata)
+	if err == nil {
+		conn.AppendToChains(group)
+	}
+	return conn, err
+}
+
+func listenProbe(ctx context.Context, metadata *C.Metadata, group probeGroup) (C.PacketConn, error) {
+	proxy := probeCandidate(group, metadata)
+	if proxy == nil {
+		return nil, errProbeNoCandidates
+	}
+	conn, err := proxy.ListenPacketContext(ctx, metadata)
+	if err == nil {
+		conn.AppendToChains(group)
+	}
+	return conn, err
+}
