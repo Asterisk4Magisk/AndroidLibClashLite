@@ -1,0 +1,192 @@
+diff --git a/crates/meow-config/src/internal_http.rs b/crates/meow-config/src/internal_http.rs
+index 1cc6cd8..cea0259 100644
+--- a/crates/meow-config/src/internal_http.rs
++++ b/crates/meow-config/src/internal_http.rs
+@@ -32,6 +32,7 @@ use tracing::{debug, warn};
+ use url::Url;
+
+ const MAX_REDIRECTS: u8 = 5;
++const MAX_SUBSCRIPTION_REDIRECTS: u8 = 10;
+ /// Bounds the proxy dial and the TLS handshake. Without it, a fetch through
+ /// an unreachable upstream (e.g. rule-provider load at startup while the
+ /// network is down) inherits the adapter's connect behaviour — which for some
+@@ -243,7 +244,16 @@ pub async fn fetch_response(
+     proxy: Option<&Arc<dyn Proxy>>,
+     headers: &[(String, String)],
+ ) -> Result<Response> {
+-    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, false).await
++    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, FetchMode::Standard).await
++}
++
++/// Android primary subscription download: credentials stay scoped to the origin.
++pub async fn fetch_subscription(
++    url: &str,
++    proxy: Option<&Arc<dyn Proxy>>,
++    headers: &[(String, String)],
++) -> Result<Response> {
++    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, FetchMode::Subscription).await
+ }
+
+ /// [`fetch`] with an opt-in direct fallback, used only by the geodata
+@@ -261,9 +271,15 @@ pub(crate) async fn fetch_or_direct(
+     proxy: Option<&Arc<dyn Proxy>>,
+     headers: &[(String, String)],
+ ) -> Result<Vec<u8>> {
+-    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, true)
+-        .await
+-        .map(|response| response.body)
++    fetch_capped(
++        url,
++        proxy,
++        headers,
++        MAX_BODY_BYTES,
++        FetchMode::DirectFallback,
++    )
++    .await
++    .map(|response| response.body)
+ }
+
+ /// A terminal 2xx response, after redirects.
+@@ -287,27 +303,45 @@ impl Response {
+     }
+ }
+
++enum FetchMode {
++    Standard,
++    DirectFallback,
++    Subscription,
++}
++
+ /// [`fetch_response`] with the body cap as a parameter, so tests can
+ /// exercise the oversize paths without transferring hundreds of megabytes.
+-/// `direct_fallback` is the [`fetch_or_direct`] opt-in described there.
++/// The mode selects the redirect, credential and fallback policy.
+ async fn fetch_capped(
+     url: &str,
+     proxy: Option<&Arc<dyn Proxy>>,
+     headers: &[(String, String)],
+     limit: usize,
+-    direct_fallback: bool,
++    mode: FetchMode,
+ ) -> Result<Response> {
+     let mut current = Url::parse(url).map_err(|e| anyhow!("invalid URL: {e}"))?;
+     let mut headers = headers.to_vec();
+-    for attempt in 0..=MAX_REDIRECTS {
++    let subscription = matches!(mode, FetchMode::Subscription);
++    let redirect_limit = if subscription {
++        MAX_SUBSCRIPTION_REDIRECTS
++    } else {
++        MAX_REDIRECTS
++    };
++    for attempt in 0..=redirect_limit {
+         match fetch_one(&current, proxy, &headers, limit).await {
+             Ok(Outcome::Body(response)) => return Ok(response),
+             Ok(Outcome::Redirect(next)) => {
+                 let next = current
+                     .join(&next)
+                     .map_err(|e| anyhow!("bad redirect Location: {e}"))?;
++                if subscription && current.scheme() == "https" && next.scheme() != "https" {
++                    bail!("HTTPS subscription redirect downgrade is not allowed");
++                }
+                 if current.origin() != next.origin() {
+                     headers.retain(|(name, _)| {
++                        if subscription && !name.eq_ignore_ascii_case("user-agent") {
++                            return false;
++                        }
+                         ![
+                             "authorization",
+                             "cookie",
+@@ -327,14 +361,27 @@ async fn fetch_capped(
+                 // from silently going direct, and `ProxyDialFailed`
+                 // confines the retry to the connect phase — TLS, HTTP
+                 // status and body errors keep their loud failure.
+-                if direct_fallback && attempt == 0 && e.is::<ProxyDialFailed>() {
++                if matches!(mode, FetchMode::DirectFallback)
++                    && attempt == 0
++                    && e.is::<ProxyDialFailed>()
++                {
+                     warn!("{e:#}; falling back to a direct fetch");
+-                    return Box::pin(fetch_capped(url, None, &headers, limit, false)).await;
++                    return Box::pin(fetch_capped(
++                        url,
++                        None,
++                        &headers,
++                        limit,
++                        FetchMode::Standard,
++                    ))
++                    .await;
+                 }
+                 return Err(e);
+             }
+         }
+     }
++    if subscription {
++        bail!("too many subscription redirects");
++    }
+     bail!("too many redirects (> {MAX_REDIRECTS})")
+ }
+
+@@ -538,6 +585,22 @@ where
+         .map_err(|_| anyhow!("response read timed out after {READ_TIMEOUT:?}"))?
+ }
+
++fn check_hwid_headers(headers: &[httparse::Header<'_>]) -> Result<()> {
++    let flag = |name: &str| {
++        headers.iter().any(|h| {
++            h.name.eq_ignore_ascii_case(name)
++                && std::str::from_utf8(h.value).is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"))
++        })
++    };
++    if flag("x-hwid-max-devices-reached") || flag("x-hwid-limit") {
++        bail!("HWID_LIMIT_REACHED");
++    }
++    if flag("x-hwid-not-supported") {
++        bail!("HWID_NOT_SUPPORTED");
++    }
++    Ok(())
++}
++
+ async fn read_response_inner(
+     reader: &mut (impl AsyncBufRead + Unpin),
+     limit: usize,
+@@ -580,6 +643,7 @@ async fn read_response_inner(
+         .code
+         .ok_or_else(|| anyhow!("response missing status code"))?;
+
++    check_hwid_headers(resp.headers)?;
+     if (300..400).contains(&status) {
+         for h in resp.headers.iter() {
+             if h.name.eq_ignore_ascii_case("location") {
+@@ -1064,7 +1128,9 @@ mod tests {
+     async fn response_bytes_capped_rejects_oversize_content_length() {
+         let url =
+             spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nshort").await;
+-        let err = fetch_capped(&url, None, &[], 16, false).await.unwrap_err();
++        let err = fetch_capped(&url, None, &[], 16, FetchMode::Standard)
++            .await
++            .unwrap_err();
+         assert!(
+             err.to_string().contains("exceeds max body size"),
+             "unexpected error: {err}"
+@@ -1080,7 +1146,9 @@ mod tests {
+             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
+         )
+         .await;
+-        let err = fetch_capped(&url, None, &[], 8, false).await.unwrap_err();
++        let err = fetch_capped(&url, None, &[], 8, FetchMode::Standard)
++            .await
++            .unwrap_err();
+         assert!(
+             err.to_string().contains("exceeds max body size"),
+             "unexpected error: {err}"
+@@ -1090,7 +1158,9 @@ mod tests {
+     #[tokio::test]
+     async fn response_bytes_capped_accepts_body_within_limit() {
+         let url = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+-        let response = fetch_capped(&url, None, &[], 16, false).await.unwrap();
++        let response = fetch_capped(&url, None, &[], 16, FetchMode::Standard)
++            .await
++            .unwrap();
+         assert_eq!(response.body, b"hello");
+     }
+

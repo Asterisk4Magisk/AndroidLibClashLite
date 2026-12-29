@@ -17,9 +17,7 @@ Keep this ordering when adding or renumbering patches.
   DNS, invalidates cached answers, and rejects stale in-flight `system` replies.
 - `0003-android-tproxy.patch`: enables upstream transparent TCP and dual-stack
   UDP on Android and maps `tproxy-port` to an externally managed listener. It adds ROOT
-  UID/package lookup, externally managed named-listener firewall defaults,
-  and the Android subscription redirect and HWID policies to the upstream HTTP
-  client.
+  UID/package lookup and externally managed named-listener firewall defaults.
 - `0004-global-proxy-order.patch`: preserves Mihomo's GLOBAL member order (DIRECT,
   REJECT, declared proxies, declared groups) independently of dependency build
   order. The primary outbound remains the default without moving it in the list;
@@ -54,6 +52,8 @@ Keep this ordering when adding or renumbering patches.
   demand when a provider installs a new rule set, including nested rules.
 - `0014-background-timers.patch` lets the standalone Android CLI defer
   periodic health checks and provider refreshes on a shared watch channel.
+- `0016-subscription-http.patch` applies Android subscription redirect and
+  request header policies and checks HWID denial headers before reading the body.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android
