@@ -1,67 +1,104 @@
 # AndroidLibClashLite
 
-Android library bindings for Mihomo (Go/gomobile) and Meow (Rust/JNI).
-Each variant provides a VPN JNI library and a standalone CLI for ROOT use.
-Both expose the `libclash.Libclash` Java API; select one AAR per application.
+Choose **one AAR**. Both provide `libclash.Libclash` and a standalone launcher.
 
-| Core | AAR | Documentation |
-| --- | --- | --- |
-| Mihomo / Go | `libclash.aar` | [Go build and integration](go/README.md) |
-| Meow / Rust | `libclash-rs.aar` | [Rust build and integration](rust/README.md) |
+| Build guide | AAR | JNI library | Launcher | VPN stacks | ROOT modes |
+| --- | --- | --- | --- | --- | --- |
+| [Mihomo](go/README.md) | `libclash.aar` | `libgojni.so` | `libmihomo.so` | system, gvisor, mixed, mips | TPROXY, TUN |
+| [Meow](rust/README.md) | `libclash-rs.aar` | `librsjni.so` | `libmeow.so` | lwIP | TPROXY |
 
-Each AAR has a matching `-sources.jar`. Build requirements, native library names,
-API contracts, configuration behavior and tests are documented with each core.
+## Android integration
 
-## Project layout
+Add `implementation(files("libs/libclash.aar"))` to the app's dependencies
+(use `libclash-rs.aar` for Meow). Set `android.packaging.jniLibs.useLegacyPackaging = true`
+for imports, Meow validation and CLI sessions.
 
-```text
-go/                 Mihomo implementation, Java bindings and source overlays
-rust/               Meow implementation, Java bindings and Android patches
-android/            Shared Android integration
-  libclash/         Shared Java interface
-  systemdns/        System DNS helper
-  tools/            Android integration tests
-scripts/            Build, source preparation and upstream update entry points
-.github/workflows/  Core builds and unified release automation
+Initialize once with an absolute home path and a `libclash.ContentResolver`.
+
+```kotlin
+libclash.AndroidPlatform.initialize(application)
+libclash.Libclash.init(home, appVersion, sdkVersion, contentResolver)
 ```
 
-Build scripts run from the repository root. Go module commands run in `go/`;
-Cargo commands run in `rust/`.
+Keep blocking calls off the UI thread. Completion callbacks receive an empty
+error string on success. Close unused log subscriptions.
+
+## Profile preparation and import
+
+Call `prepareProfile(callback, taskId, directory, url, optionsJson)` in a private
+directory. An empty URL reads `config.yaml`. Downloads replace it atomically
+before validation, so failed validation leaves the input available for editing.
+After `cancelProfilePreparation(taskId)`, await completion before cleanup or ID reuse.
+
+Pass `{}` for defaults. Preparation ignores session overrides and keys.
+
+| Option | Scope |
+| --- | --- |
+| `ageKey` | Current request. Pass `CLASH_AGE_SECRET_KEY` to the child process. |
+| `proxy` | SOCKS5 `host`, `port` and optional `username` and `password`. |
+| `prefetchProviders` | Best-effort download of missing files through the request proxy. Off by default. |
+| `userAgent`, `requestHeaders` | Primary subscription. Cross-origin redirects drop custom headers. HTTPS downgrades fail. |
+
+For routed imports, run the launcher as the app user with
+`--prepare-providers <directory>`. The child uses the profile's DNS, routes
+and provider headers. Place `providers.json` beside `config.yaml` in dependency order.
+
+```json
+[{"kind":"Proxy","name":"Nodes"},{"kind":"Rule","name":"Sites"}]
+```
+
+Read lines beginning with `provider` and a tab. Each JSON record contains
+`kind`, `name` and `error`. Missing records or nonempty errors indicate failure.
+Keep files for retries and publish successful downloads after confirmation.
+
+## Embedded session
+
+| Operation | Contract |
+| --- | --- |
+| Load | `load(callback, directory)` reads `config.yaml`. `loadFromBytes(callback, directory, content)` preserves it. |
+| Overrides | `writeSessionOverride(json)` affects future loads. Clear with `{}`. `reset()` clears overrides and the key from `setAgeSecretKey`. |
+| Apps | Send the full `uid:package` CSV to `notifyInstalledAppsChanged` on startup and changes. |
+| DNS | Pass physical DNS endpoints to `notifyDnsChanged`, e.g. `192.0.2.1:53,[2001:db8::1]:53`. Exclude VPN DNS. Send `""` to clear. |
+| VPN | Install protection with `startTunContext(callback)`. Pass `ParcelFileDescriptor.fd` and MTU 1280–65535 to `startTun`. Close the original FD even on failure. |
+| Content | Return `detachFd()` from `ContentResolver.openContent`. The core closes the descriptor. |
+| Memory | `queryMemory()` returns process RSS in bytes. Mihomo currently labels this metric as `goHeap` in `capabilities()`. |
+| Cleanup | Call `stopTun()` or, for protection alone, `stopTunContext()` outside TUN callbacks. |
+
+## Controller extensions
+
+Use controller authentication. Exit IP, DNS events and [Tailscale](go/README.md#tailscale-management)
+also require a Unix socket or loopback and the `X-Asterisk-Probe-Token` header
+from `<core-home>/proxy-ip-probe.token`.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /asterisk/capabilities` | Compiled features, also available via `Libclash.capabilities()`. |
+| `GET` or `PATCH /asterisk/auto-switch` | Read or override [auto-switch settings](go/README.md#auto-switch). |
+| `POST /asterisk/proxy-ip-probe` | Send `outboundTag` and an HTTPS `url`. Returns `status` and, on success, `response`. |
+| `GET /asterisk/dns-events` | NDJSON with up to 1,000 recent events followed by live events. |
+
+## Standalone CLI
+
+Run the launcher from `applicationInfo.nativeLibraryDir` beside its JNI library.
+Use `-d <home> -f <config.yaml>` with absolute paths. Add `-t` to validate only.
+The ROOT runtime starts its own DNS observer and exits with status 70 if it fails.
+On `ASTERISK_POWER_FD`, byte `1` defers scheduled checks and updates.
+Byte `0` or closing the stream resumes them.
 
 ## Builds and releases
 
-- `main.yml` calls `go.yml` and `rust.yml` in parallel on relevant pushes, pull
-  requests or manual runs. A manual run with `release_tag` waits for both builds
-  and publishes both AARs and their sources JARs in one Release. Without a tag,
-  it only produces build artifacts.
-- `go.yml` and `rust.yml` are reusable workflows that build all four ABIs and
-  upload artifacts. Publishing belongs to `main.yml`.
-- `tidy.yml` checks both upstreams daily at 00:00 UTC (08:00 UTC+8), or manually.
-  It selects stable releases, applies and validates updates, then creates one
-  commit/tag and dispatches `main.yml` at that tag. It excludes prereleases and
-  never downgrades a core.
+Set `JAVA_HOME` (JDK 21+), `ANDROID_HOME` (SDK 37.0, Build Tools 37.0.0)
+and `ANDROID_NDK_HOME` (28.2.13676358). Both builds produce an AAR and a
+`-sources.jar` for API 26 with 16 KB ELF alignment. Use `--arch amd64` for
+x86_64 or omit it for all four ABIs.
 
-Release tags follow the pinned Mihomo version. A Meow-only update increments
-`-android.N` (for example, `v1.19.33-android.1`); the base tag is used if that
-Mihomo version has no tags yet. A Mihomo update uses its new version tag.
-Both cores updating together produce one release.
-
-Automatic updates create the commit/tag before the AAR builds. If a build or
-publication fails, rerun `main.yml` with the same tag as both its ref and
-`release_tag`. The daily updater also retries unpublished tags when the fixed
-versions and default-branch commit still match. Published releases are skipped;
-interrupted draft releases can resume without changing the tag.
-
-To inspect or apply an upstream update locally (Python 3.12+):
-
-```sh
-python scripts/check_upstream.py
-python scripts/check_upstream.py --apply
-```
-
-After applying a Meow update, complete the [Rust validation steps](rust/README.md#upstream-updates).
+[main.yml](.github/workflows/main.yml) builds both cores. Publish or retry
+using the same tag for the workflow ref and `release_tag`.
+[tidy.yml](.github/workflows/tidy.yml) checks stable releases daily.
+Preview updates with `python scripts/check_upstream.py` (Python 3.12+).
+Use `--apply` to update pins, then run the [Go](go/README.md#tests) and
+[Rust](rust/README.md#upstream-updates) checks.
 
 ## License
 
-Original contributions are licensed under [LGPL-3.0](LICENSE).
-Upstream and third-party code retain their respective licenses.
+[LGPL-3.0](LICENSE) covers original contributions. Third-party licenses still apply.
