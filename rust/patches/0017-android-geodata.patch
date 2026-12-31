@@ -1,0 +1,32 @@
+diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
+--- a/crates/meow-config/src/lib.rs
++++ b/crates/meow-config/src/lib.rs
+@@ -5215,3 +5215,3 @@
+ pub fn default_asn_path() -> PathBuf {
+-    existing_or_first(&meow_config_dir(), &["GeoLite2-ASN.mmdb", "ASN.mmdb"])
++    existing_or_first(&meow_config_dir(), &["ASN.mmdb", "GeoLite2-ASN.mmdb"])
+ }
+@@ -5239,4 +5239,4 @@
+-/// Uses `geosite.dat` (MetaCubeX stopped publishing `.mrs`), though loader accepts either.
++/// Reuse an existing DAT file or download to the Android resource name.
+ pub fn default_geosite_path() -> PathBuf {
+-    meow_config_dir().join("geosite.dat")
++    existing_or_first(&meow_config_dir(), &["GeoSite.dat"])
+ }
+diff --git a/crates/meow-rules/src/geosite.rs b/crates/meow-rules/src/geosite.rs
+--- a/crates/meow-rules/src/geosite.rs
++++ b/crates/meow-rules/src/geosite.rs
+@@ -370,10 +370,10 @@
+ /// Both `.mrs` (MetaCubeX binary) and `.dat` (V2Ray protobuf) are accepted —
+-/// the loader auto-detects via magic bytes. `.mrs` is preferred when both
+-/// are present, since it parses ~10× faster and has no per-entry type
+-/// fidelity loss.
++/// the loader auto-detects via magic bytes. Prefer the Android-managed
++/// database before falling back to the usual Meow candidates.
+ pub fn default_geosite_candidates() -> Vec<PathBuf> {
+     let cfg = geosite_config_dir();
+     vec![
++        cfg.join("GeoSite.dat"),
+         cfg.join("geosite.mrs"),
+         cfg.join("geosite.dat"),
+         PathBuf::from("./meow/geosite.mrs"),

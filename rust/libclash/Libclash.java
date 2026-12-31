@@ -120,8 +120,6 @@ public final class Libclash {
         nativeCall(
             "prepare",
             object(
-                "home",
-                home(),
                 "base",
                 base,
                 "content",

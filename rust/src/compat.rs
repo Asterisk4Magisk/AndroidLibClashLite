@@ -37,7 +37,6 @@ pub fn command(operation: &str, input: &str) -> Result<String> {
         "prepare" => crate::profile::prepare(
             &STANDARD.decode(text("content"))?,
             Path::new(text("base")),
-            Path::new(text("home")),
             text("session"),
         )?,
         "decrypt" => json!(String::from_utf8(crate::profile::decrypt(

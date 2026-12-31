@@ -54,6 +54,9 @@ Keep this ordering when adding or renumbering patches.
   periodic health checks and provider refreshes on a shared watch channel.
 - `0016-subscription-http.patch` applies Android subscription redirect and
   request header policies and checks HWID denial headers before reading the body.
+- `0017-android-geodata.patch` prefers the Android-managed `ASN.mmdb` and
+  `GeoSite.dat` in Meow's home for discovery and downloads. Explicit profile
+  paths keep Meow's normal directory checks.
 
 Preparation checks every patch against the pinned sources before applying it.
 When updating the pin, review and regenerate these patches, then run the Android

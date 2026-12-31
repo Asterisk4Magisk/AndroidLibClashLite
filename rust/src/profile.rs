@@ -135,11 +135,9 @@ fn merge(target: &mut Value, patch: Value) {
         }
     }
 }
-pub fn prepare(bytes: &[u8], base: &Path, home: &Path, session: &str) -> Result<serde_json::Value> {
-    anyhow::ensure!(
-        base.is_absolute() && home.is_absolute(),
-        "profile and home paths must be absolute"
-    );
+/// Leave GeoData defaults to Meow's home discovery. Only explicit paths are scoped to `base`.
+pub fn prepare(bytes: &[u8], base: &Path, session: &str) -> Result<serde_json::Value> {
+    anyhow::ensure!(base.is_absolute(), "profile path must be absolute");
     let mut value = decode(bytes)?;
     value["external-controller"] = Value::Null;
     value["external-controller-tls"] = Value::Null;
@@ -177,23 +175,6 @@ pub fn prepare(bytes: &[u8], base: &Path, home: &Path, session: &str) -> Result<
             .context("dns.nameserver must be a list")?;
         if !servers.iter().any(|v| v.as_str() == Some("system://")) {
             servers.push("system://".into());
-        }
-    }
-    // Use real files in the shared home; never reinterpret GeoIP.dat as MMDB.
-    for (key, files) in [
-        ("mmdb-path", &["Country.mmdb", "country.mmdb"][..]),
-        ("asn-path", &["ASN.mmdb", "GeoLite2-ASN.mmdb"][..]),
-        ("geosite-path", &["GeoSite.dat", "geosite.dat"][..]),
-    ] {
-        let geo = object(&mut value, "geodata");
-        if geo.get(key).is_none() {
-            if let Some(file) = files
-                .iter()
-                .map(|name| home.join(name))
-                .find(|p| p.is_file())
-            {
-                geo[key] = file.to_string_lossy().to_string().into();
-            }
         }
     }
     let mut providers = Vec::new();
@@ -283,7 +264,6 @@ mod tests {
         let result = prepare(
             raw,
             directory.path(),
-            directory.path(),
             r#"{"mode":"global","dns":{"enable":true,"nameserver":["1.1.1.1"]},"clash-for-android":{"append-system-dns":true}}"#,
         )
         .unwrap();
@@ -294,7 +274,7 @@ mod tests {
         assert_eq!(value["dns"]["store-fake-ip"], false);
         assert!(Path::new(result["providers"][0]["path"].as_str().unwrap())
             .starts_with(directory.path().join("providers")));
-        let defaults = prepare(b"mode: rule\n", directory.path(), directory.path(), "{}").unwrap();
+        let defaults = prepare(b"mode: rule\n", directory.path(), "{}").unwrap();
         let defaults: Value = serde_yaml::from_str(defaults["yaml"].as_str().unwrap()).unwrap();
         assert_eq!(defaults["dns"]["fake-ip-range"], "28.0.0.0/8");
         assert_eq!(
