@@ -11,14 +11,13 @@ public final class LogSubscription implements AutoCloseable {
     this.callback = callback;
   }
 
-  boolean deliver(String message) {
-    if (closed) return false;
+  void deliver(String message) {
+    if (closed) return;
     try {
       if (!callback.received(message)) close();
     } catch (RuntimeException e) {
       close();
     }
-    return !closed;
   }
 
   @Override

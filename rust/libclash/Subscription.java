@@ -14,7 +14,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -54,13 +53,12 @@ final class Subscription {
     final File directory;
     final String url;
     final JSONObject options;
-    final AtomicBoolean completed = new AtomicBoolean();
     volatile boolean cancelled;
-    boolean started;
+    boolean started, completed; // Guarded by the task monitor.
     volatile Future<?> future;
     volatile InputStream stream;
     volatile Process process;
-    JSONObject downloadHeaders = new JSONObject();
+    JSONObject downloadHeaders;
 
     Task(FetchCallback callback, long id, File directory, String url, JSONObject options) {
       this.callback = callback;
@@ -71,7 +69,7 @@ final class Subscription {
     }
 
     synchronized void cancel() {
-      if (completed.get()) return;
+      if (completed) return;
       cancelled = true;
       Libclash.nativeCall("cancelFetch", Libclash.object("id", id));
       closeStream();
@@ -101,7 +99,8 @@ final class Subscription {
     }
 
     synchronized void finish(String error) {
-      if (!completed.compareAndSet(false, true)) return;
+      if (completed) return;
+      completed = true;
       TASKS.remove(id, this);
       Libclash.nativeCall("endFetch", Libclash.object("id", id));
       callback.complete(error);
@@ -109,7 +108,7 @@ final class Subscription {
 
     public void run() {
       synchronized (this) {
-        if (completed.get()) return;
+        if (completed) return;
         started = true;
       }
       String error = "";
@@ -121,12 +120,10 @@ final class Subscription {
         if (url.isEmpty())
           bytes = Files.readAllBytes(config.toPath());
         else {
-          status(
-              "FetchConfiguration",
-              -1,
-              -1,
-              new URI(url).getHost() == null ? url : new URI(url).getHost());
-          bytes = download(url, true);
+          URI uri = new URI(url);
+          String host = uri.getHost();
+          status("FetchConfiguration", -1, -1, host == null ? url : host);
+          bytes = download(uri, true);
           synchronized (this) {
             check();
             Libclash.atomicWrite(config, bytes);
@@ -151,7 +148,7 @@ final class Subscription {
           if (file.isFile() || source.isEmpty()) continue;
           status("FetchProviders", i, providers.length(), provider.getString("name"));
           try {
-            byte[] content = download(source, false);
+            byte[] content = download(new URI(source), false);
             synchronized (this) {
               check();
               Libclash.atomicWrite(file, content);
@@ -175,17 +172,13 @@ final class Subscription {
         error = cancelled ? "context canceled" : e.getMessage();
         if (error == null) error = e.toString();
       } finally {
-        closeStream();
-        Process child = process;
-        if (child != null) child.destroy();
         finish(error);
       }
     }
 
-    byte[] download(String source, boolean primary) throws Exception {
+    byte[] download(URI uri, boolean primary) throws Exception {
       check();
-      downloadHeaders = new JSONObject();
-      URI uri = new URI(source);
+      String source = uri.toString();
       String scheme = uri.getScheme();
       if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
         JSONObject request =
@@ -200,6 +193,7 @@ final class Subscription {
         if (primary) reportHeaders(downloadHeaders);
         return java.util.Base64.getDecoder().decode(response.getString("body"));
       }
+      downloadHeaders = new JSONObject();
       InputStream input;
       if ("content".equalsIgnoreCase(scheme)) {
         ContentResolver resolver = Libclash.contentResolver;

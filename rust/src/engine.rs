@@ -102,13 +102,19 @@ fn check_config(raw: &RawConfig) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn parse(
-    bytes: &[u8],
-) -> Result<(RawConfig, crate::autoswitch::Settings, Option<String>)> {
-    meow_common::process_lookup::enable_inbound_process_info();
+fn parse(bytes: &[u8]) -> Result<(RawConfig, crate::autoswitch::Settings, Option<String>)> {
     let (value, controller_unix) = crate::profile::decode_core(bytes)?;
-    let raw = meow_config::parse_raw_yaml(&serde_yaml::to_string(&value)?)
-        .context("parse configuration")?;
+    let (raw, settings, _) = parse_core(&value)?;
+    Ok((raw, settings, controller_unix))
+}
+
+/// Return the exact YAML checked here for forwarding to Meow on reload.
+pub(crate) fn parse_core(
+    value: &serde_yaml::Value,
+) -> Result<(RawConfig, crate::autoswitch::Settings, String)> {
+    meow_common::process_lookup::enable_inbound_process_info();
+    let yaml = serde_yaml::to_string(value)?;
+    let raw = meow_config::parse_raw_yaml(&yaml).context("parse configuration")?;
     let settings = value
         .get("asterisk-auto-switch")
         .filter(|v| !v.is_null())
@@ -117,7 +123,7 @@ pub(crate) fn parse(
         .transpose()?
         .unwrap_or_default();
     check_config(&raw)?;
-    Ok((raw, settings, controller_unix))
+    Ok((raw, settings, yaml))
 }
 
 pub fn start(home: &str, base: &str, bytes: &[u8], config_path: Option<String>) -> Result<()> {

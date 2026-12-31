@@ -25,8 +25,8 @@ import org.json.JSONTokener;
 public final class Libclash {
   private Libclash() {}
 
-  static final Object LIFECYCLE = new Object();
-  static final ExecutorService WORK =
+  private static final Object LIFECYCLE = new Object();
+  private static final ExecutorService WORK =
       Executors.newSingleThreadExecutor(r -> daemon(r, "meow-config"));
   private static final ScheduledExecutorService EVENTS =
       Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "meow-events"));
@@ -101,7 +101,7 @@ public final class Libclash {
     }
   }
 
-  static IllegalStateException failure(Exception e) {
+  private static IllegalStateException failure(Exception e) {
     return e instanceof IllegalStateException
         ? (IllegalStateException) e
         : new IllegalStateException(e.getMessage(), e);
@@ -128,7 +128,7 @@ public final class Libclash {
                 session));
   }
 
-  static String call(String method, String path, String body) {
+  private static String call(String method, String path, String body) {
     try {
       JSONObject response = new JSONObject(NativeBridge.request(method, path, body));
       String content = response.getString("body");
@@ -142,7 +142,7 @@ public final class Libclash {
     }
   }
 
-  static String encoded(String value) {
+  private static String encoded(String value) {
     try {
       return java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20");
     } catch (Exception e) {
@@ -150,7 +150,7 @@ public final class Libclash {
     }
   }
 
-  static String get(String path) {
+  private static String get(String path) {
     return call("GET", path, "");
   }
 
@@ -487,7 +487,7 @@ public final class Libclash {
     return ((Number) nativeCall("memory", object())).longValue();
   }
 
-  static long timestamp(String time) {
+  private static long timestamp(String time) {
     try {
       return Math.max(0, Instant.parse(time).toEpochMilli());
     } catch (Exception e) {

@@ -250,8 +250,7 @@ async fn extend(State(extension): State<Extension>, mut request: Request, next: 
                 value["external-controller"] = serde_yaml::Value::Null;
                 value["external-controller-tls"] = serde_yaml::Value::Null;
             }
-            let normalized = serde_yaml::to_string(&value)?;
-            let (raw, settings, _) = crate::engine::parse(normalized.as_bytes())?;
+            let (raw, settings, normalized) = crate::engine::parse_core(&value)?;
             let mut restart = restart_fields(&extension.startup, &raw)?;
             if extension.controller_unix != controller_unix {
                 restart.push("external-controller-unix");

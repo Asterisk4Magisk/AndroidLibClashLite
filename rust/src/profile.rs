@@ -63,49 +63,19 @@ pub fn decode_core(bytes: &[u8]) -> Result<(Value, Option<String>)> {
     Ok((value, socket))
 }
 
-pub fn decode_with_diagnostics(
-    bytes: &[u8],
-) -> Result<(Value, Vec<crate::compatibility::Diagnostic>)> {
+fn parse_yaml(bytes: &[u8]) -> Result<Value> {
     let bytes = decrypt(bytes, &AGE_KEYS.read())?;
     let mut value: Value =
         serde_yaml::from_str(std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}'))?;
     value.apply_merge()?;
     anyhow::ensure!(value.is_mapping(), "configuration must be a YAML mapping");
-    if let Some(store) = value
-        .get("profile")
-        .and_then(|p| p.get("store-fake-ip"))
-        .cloned()
-    {
-        object(&mut value, "dns")
-            .as_mapping_mut()
-            .unwrap()
-            .entry("store-fake-ip".into())
-            .or_insert(store);
-    }
-    if let Some(urls) = value.get("geox-url").cloned() {
-        let target = object(object(&mut value, "geodata"), "url");
-        for key in ["mmdb", "asn", "geosite"] {
-            if let Some(url) = urls.get(key) {
-                target
-                    .as_mapping_mut()
-                    .unwrap()
-                    .entry(key.into())
-                    .or_insert(url.clone());
-            }
-        }
-    }
-    for (old, new) in [
-        ("geo-auto-update", "auto-update"),
-        ("geo-update-interval", "auto-update-interval"),
-    ] {
-        if let Some(v) = value.get(old).cloned() {
-            object(&mut value, "geodata")
-                .as_mapping_mut()
-                .unwrap()
-                .entry(new.into())
-                .or_insert(v);
-        }
-    }
+    Ok(value)
+}
+
+pub fn decode_with_diagnostics(
+    bytes: &[u8],
+) -> Result<(Value, Vec<crate::compatibility::Diagnostic>)> {
+    let mut value = parse_yaml(bytes)?;
     let diagnostics = crate::compatibility::normalize(&mut value);
     Ok((value, diagnostics))
 }
@@ -121,15 +91,15 @@ fn object<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
     entry
 }
 fn merge(target: &mut Value, patch: Value) {
-    if let (Some(target), Some(patch)) = (target.as_mapping_mut(), patch.as_mapping()) {
+    if let (Some(target), Value::Mapping(patch)) = (target.as_mapping_mut(), patch) {
         for (key, value) in patch {
             if value.is_null() {
                 continue;
             }
-            match target.get_mut(key) {
-                Some(old) if old.is_mapping() && value.is_mapping() => merge(old, value.clone()),
+            match target.get_mut(&key) {
+                Some(old) if old.is_mapping() && value.is_mapping() => merge(old, value),
                 _ => {
-                    target.insert(key.clone(), value.clone());
+                    target.insert(key, value);
                 }
             }
         }
@@ -138,11 +108,14 @@ fn merge(target: &mut Value, patch: Value) {
 /// Leave GeoData defaults to Meow's home discovery. Only explicit paths are scoped to `base`.
 pub fn prepare(bytes: &[u8], base: &Path, session: &str) -> Result<serde_json::Value> {
     anyhow::ensure!(base.is_absolute(), "profile path must be absolute");
-    let mut value = decode(bytes)?;
+    let mut value = parse_yaml(bytes)?;
     value["external-controller"] = Value::Null;
     value["external-controller-tls"] = Value::Null;
-    merge(&mut value, serde_yaml::from_str(session)?);
-    value = decode(serde_yaml::to_string(&value)?.as_bytes())?;
+    if session != "{}" {
+        merge(&mut value, serde_yaml::from_str(session)?);
+        value.apply_merge()?;
+    }
+    crate::compatibility::log(&crate::compatibility::normalize(&mut value));
     value["interface-name"] = "".into();
     value["routing-mark"] = 0.into();
     object(&mut value, "tun")["enable"] = false.into();
@@ -154,11 +127,12 @@ pub fn prepare(bytes: &[u8], base: &Path, session: &str) -> Result<serde_json::V
             )
         });
     }
-    let append = value
-        .get("clash-for-android")
-        .and_then(|v| v.get("append-system-dns"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let android = value
+        .as_mapping_mut()
+        .unwrap()
+        .remove("clash-for-android")
+        .unwrap_or_default();
+    let append = android.get("append-system-dns").and_then(Value::as_bool) == Some(true);
     let dns = object(&mut value, "dns");
     let default_dns = dns.get("enable").and_then(Value::as_bool) != Some(true);
     if default_dns {
@@ -215,10 +189,11 @@ pub fn prepare(bytes: &[u8], base: &Path, session: &str) -> Result<serde_json::V
             }
         }
     }
-    Ok(
-        serde_json::json!({"yaml":serde_yaml::to_string(&value)?,"providers":providers,
-            "subtitlePattern":value.get("clash-for-android").and_then(|v| v.get("ui-subtitle-pattern")).and_then(Value::as_str).unwrap_or("")}),
-    )
+    Ok(serde_json::json!({
+        "yaml": serde_yaml::to_string(&value)?,
+        "providers": providers,
+        "subtitlePattern": android.get("ui-subtitle-pattern").and_then(Value::as_str).unwrap_or(""),
+    }))
 }
 
 #[cfg(test)]
@@ -255,23 +230,24 @@ mod tests {
     fn android_profile_overrides_providers_and_dns_mapping() {
         let directory = tempfile::tempdir().unwrap();
         let raw = b"mode: rule\nprofile: {store-fake-ip: false}\ngeox-url: {mmdb: 'https://geo.test/country.mmdb', geosite: 'https://geo.test/geosite.dat'}\nproxy-providers: {remote: {type: http, url: 'https://sub.test/nodes', path: '../outside/nodes.yaml'}}\ntun: {enable: true}\n";
-        let mapped = decode(raw).unwrap();
-        assert_eq!(mapped["dns"]["store-fake-ip"], false);
-        assert_eq!(
-            mapped["geodata"]["url"]["mmdb"].as_str().unwrap(),
-            "https://geo.test/country.mmdb"
-        );
         let result = prepare(
             raw,
             directory.path(),
             r#"{"mode":"global","dns":{"enable":true,"nameserver":["1.1.1.1"]},"clash-for-android":{"append-system-dns":true}}"#,
         )
         .unwrap();
-        let value: Value = serde_yaml::from_str(result["yaml"].as_str().unwrap()).unwrap();
+        let yaml = result["yaml"].as_str().unwrap();
+        let value: Value = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(value["mode"], "global");
         assert_eq!(value["tun"]["enable"], false);
         assert_eq!(value["dns"]["nameserver"][1], "system://");
-        assert_eq!(value["dns"]["store-fake-ip"], false);
+        assert!(value.get("clash-for-android").is_none());
+        assert!(value["dns"].get("store-fake-ip").is_none());
+        assert!(value.get("geodata").is_none());
+        let config = meow_config::parse_raw_yaml(yaml).unwrap();
+        let geo = meow_config::geodata::parse_geodata(&config).unwrap();
+        assert!(!meow_config::resolve_profile(&config).store_fake_ip);
+        assert_eq!(geo.mmdb_url, "https://geo.test/country.mmdb");
         assert!(Path::new(result["providers"][0]["path"].as_str().unwrap())
             .starts_with(directory.path().join("providers")));
         let defaults = prepare(b"mode: rule\n", directory.path(), "{}").unwrap();
