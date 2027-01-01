@@ -1,5 +1,5 @@
 diff --git a/crates/meow-config/src/proxy_provider.rs b/crates/meow-config/src/proxy_provider.rs
-index 349b854..9ef228a 100644
+index 986f68d..a4c0980 100644
 --- a/crates/meow-config/src/proxy_provider.rs
 +++ b/crates/meow-config/src/proxy_provider.rs
 @@ -926,12 +926,12 @@ impl ProxyProvider {
@@ -17,19 +17,13 @@ index 349b854..9ef228a 100644
          let Vehicle::Http {
              cache_path: Some(path),
              ..
-@@ -1637,7 +1637,16 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
+@@ -1637,7 +1637,10 @@ pub(crate) async fn load_proxy_providers_within_with_policy(
          } else if crate::is_offline_validate() {
              // Offline validation (`-t`) skips HTTP fetches so unreachable feeds don't hang config checks.
          } else if provider.load_from_cache().await {
 -            provider.background_pending.store(true, Ordering::Relaxed);
-+            let updated = provider.updated_at_secs();
-+            let modified = UNIX_EPOCH.checked_add(Duration::from_secs(updated));
-+            if updated == 0
-+                || crate::rule_provider::cache_needs_revalidation(
-+                    modified,
-+                    raw.interval.unwrap_or(0),
-+                )
-+            {
++            let modified = UNIX_EPOCH.checked_add(Duration::from_secs(provider.updated_at_secs()));
++            if crate::rule_provider::cache_needs_revalidation(modified, raw.interval.unwrap_or(0)) {
 +                provider.background_pending.store(true, Ordering::Relaxed);
 +            }
          } else {

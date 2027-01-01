@@ -1,5 +1,5 @@
 diff --git a/crates/meow-common/src/lib.rs b/crates/meow-common/src/lib.rs
-index 3b26efb..3569251 100644
+index 5d9e407..1a9d076 100644
 --- a/crates/meow-common/src/lib.rs
 +++ b/crates/meow-common/src/lib.rs
 @@ -19,6 +19,36 @@ pub const MAX_DURATION_SECS: u64 = 10 * 365 * 24 * 60 * 60;
@@ -84,10 +84,10 @@ index 3bcd943..cf23f39 100644
          // embedder's registry must not pin the map (and transitively a
          // proxy-registry generation via `FetchContext`) forever — the
 diff --git a/crates/meow-tunnel/src/health_check.rs b/crates/meow-tunnel/src/health_check.rs
-index a9fc883..de77cb6 100644
+index b8e8f04..04de62a 100644
 --- a/crates/meow-tunnel/src/health_check.rs
 +++ b/crates/meow-tunnel/src/health_check.rs
-@@ -298,6 +298,8 @@ async fn run_health_check_loop_with_wakes(
+@@ -417,6 +417,8 @@ async fn run_health_check_loop_with_wakes(
          now
      };
 
@@ -96,7 +96,7 @@ index a9fc883..de77cb6 100644
      loop {
          let wake_reason = loop {
              // Mark the current proxies epoch seen *before* reading `group_wake`
-@@ -347,7 +349,18 @@ async fn run_health_check_loop_with_wakes(
+@@ -477,7 +479,18 @@ async fn run_health_check_loop_with_wakes(
              )
              .await
              {
@@ -114,5 +114,5 @@ index a9fc883..de77cb6 100644
 +                    break WakeReason::Scheduled;
 +                }
                  WaitEvent::ParentWake => break WakeReason::ChildRecovered,
-                 WaitEvent::GroupWake => {
-                     let now = tokio::time::Instant::now();
+                 WaitEvent::GroupWake if stale || offline.has_changed().unwrap_or(false) => {
+                     break WakeReason::GroupWake;

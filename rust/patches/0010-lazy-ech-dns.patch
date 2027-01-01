@@ -1,0 +1,277 @@
+diff --git a/crates/meow-config/src/ech_dns.rs b/crates/meow-config/src/ech_dns.rs
+index ce344c0..648f25d 100644
+--- a/crates/meow-config/src/ech_dns.rs
++++ b/crates/meow-config/src/ech_dns.rs
+@@ -1,28 +1,6 @@
+-//! DNS-sourced ECH config lookup and pre-resolution pass.
+-//!
+-//! Resolves the wire-format `ECHConfigList` from an HTTPS (RR type 65) record
+-//! before the proxy graph is ready. Queries go through the internal `meow-dns`
+-//! client so socket creation can be intercepted by host integrations
+-//! (e.g. Android `protect()`).
+-//!
+-//! # Why not the in-process resolver?
+-//!
+-//! `meow-dns::Resolver` is built *from* the parsed config, so at parse time
+-//! it does not yet exist. Static nodes can bootstrap from the profile's
+-//! direct, IP-literal proxy-server DoH resolvers. Other callers
+-//! use the built-in DoH resolvers followed by the system nameservers.
+-//!
+-//! # Why a separate pre-resolution pass?
+-//!
+-//! `parse_proxy` is sync and called from many places (including sync API
+-//! reload paths and #[test] unit tests). Pushing async DNS into it would
+-//! force a wide cascade. Instead, callers in async contexts run
+-//! [`preresolve_ech`] over the proxy YAML map *before* parsing — it walks
+-//! every proxy with `ech-opts: { enable: true }` and no inline `config:`,
+-//! does the HTTPS lookup, and writes the result back into the map as
+-//! base64. The downstream sync parser then sees a fully inline config.
+-//!
+-//! upstream: `component/ech/dns.go::QueryECHConfigList`
++//! Resolve DNS-backed ECH on the first TLS dial. Shadowsocks plugins
++//! need inline bytes at load time. Both use the same DoH selection rules.
++
+ use base64::Engine;
+ use hickory_proto::op::ResponseCode;
+ use hickory_proto::rr::rdata::svcb::SvcParamValue;
+@@ -352,8 +330,11 @@ fn configured_doh(dns: &crate::raw::RawDns) -> Vec<Arc<DnsClient>> {
+ }
+
+ /// A slow resolver must not block startup if a second one is reachable.
+-/// Only query the configured DoH endpoints. Never fall back to UDP on failure.
++/// Never fall back to the system resolvers after a configured DoH failure.
+ async fn fetch_configured_ech(name: &str, clients: &[Arc<DnsClient>]) -> Result<Vec<u8>, String> {
++    if clients.is_empty() {
++        return fetch_ech_from_dns(name).await;
++    }
+     for pair in clients.chunks(2) {
+         let mut queries = tokio::task::JoinSet::new();
+         for client in pair {
+@@ -373,6 +354,60 @@ async fn fetch_configured_ech(name: &str, clients: &[Arc<DnsClient>]) -> Result<
+     Err("ech-dns: configured proxy-server DoH resolvers returned no ECH configuration".into())
+ }
+
++type BootstrapClients = Arc<[Arc<DnsClient>]>;
++
++fn bootstrap_clients(dns: Option<&crate::raw::RawDns>) -> BootstrapClients {
++    #[cfg(feature = "dns-encrypted")]
++    let clients = dns.map(configured_doh).unwrap_or_default();
++    #[cfg(not(feature = "dns-encrypted"))]
++    let clients = {
++        let _ = dns;
++        Vec::new()
++    };
++    clients.into()
++}
++
++tokio::task_local! {
++    static STATIC_DOH: BootstrapClients;
++}
++
++// Scope the profile's bootstrap pool to this synchronous graph build, including reloads.
++pub(crate) fn with_static_dns<T>(dns: Option<&crate::raw::RawDns>, build: impl FnOnce() -> T) -> T {
++    STATIC_DOH.sync_scope(bootstrap_clients(dns), build)
++}
++
++struct DnsEch {
++    name: String,
++    clients: BootstrapClients,
++}
++
++impl std::fmt::Debug for DnsEch {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_tuple("DnsEch").field(&self.name).finish()
++    }
++}
++
++#[async_trait::async_trait]
++impl meow_transport::tls::EchResolver for DnsEch {
++    async fn resolve(&self) -> Result<Vec<u8>, String> {
++        fetch_configured_ech(&self.name, &self.clients).await
++    }
++}
++
++pub(crate) fn deferred_ech(proxy: &HashMap<String, Value>) -> Option<meow_transport::tls::EchOpts> {
++    let EchLookupPlan::Resolve { query_name, .. } = inspect_proxy_ech(proxy) else {
++        return None;
++    };
++    let clients = STATIC_DOH.try_with(Arc::clone).unwrap_or_default();
++    Some(meow_transport::tls::EchOpts::Dns {
++        resolver: Arc::new(DnsEch {
++            name: query_name,
++            clients,
++        }),
++        cache: Default::default(),
++    })
++}
++
+ pub async fn preresolve_ech(
+     proxies: &mut [HashMap<String, Value>],
+     strict: bool,
+@@ -380,7 +415,7 @@ pub async fn preresolve_ech(
+     preresolve_ech_with_dns(proxies, strict, None).await
+ }
+
+-/// Resolve static proxy ECH records at startup or on a full config reload.
++/// Resolve plugin ECH records at startup or on a full config reload.
+ /// With an eligible proxy-server DoH pool, queries stay in that pool even
+ /// when every server fails. Other callers can keep using [`preresolve_ech`].
+ pub async fn preresolve_ech_with_dns(
+@@ -395,7 +430,11 @@ pub async fn preresolve_ech_with_dns(
+     let mut targets: Vec<(usize, String, EchTargetKind)> = Vec::new();
+     let mut unique_names: HashSet<String> = HashSet::new();
+     for (idx, proxy) in proxies.iter().enumerate() {
+-        if let EchLookupPlan::Resolve { query_name, kind } = inspect_proxy_ech(proxy) {
++        if let EchLookupPlan::Resolve {
++            query_name,
++            kind: kind @ EchTargetKind::SsPlugin { .. },
++        } = inspect_proxy_ech(proxy)
++        {
+             unique_names.insert(query_name.clone());
+             targets.push((idx, query_name, kind));
+         }
+@@ -404,14 +443,7 @@ pub async fn preresolve_ech_with_dns(
+         return Ok(());
+     }
+
+-    #[cfg(feature = "dns-encrypted")]
+-    let clients = dns.map(configured_doh).unwrap_or_default();
+-    #[cfg(not(feature = "dns-encrypted"))]
+-    let clients = {
+-        let _ = dns;
+-        Vec::new()
+-    };
+-    let clients = Arc::new(clients);
++    let clients = bootstrap_clients(dns);
+     let sem = Arc::new(tokio::sync::Semaphore::new(PRERESOLVE_CONCURRENCY));
+     let mut handles = Vec::with_capacity(unique_names.len());
+     for q in unique_names {
+@@ -419,11 +451,7 @@ pub async fn preresolve_ech_with_dns(
+         let clients = Arc::clone(&clients);
+         handles.push(tokio::spawn(async move {
+             let _permit = sem.acquire_owned().await.ok();
+-            let res = if clients.is_empty() {
+-                fetch_ech_from_dns(&q).await
+-            } else {
+-                fetch_configured_ech(&q, &clients).await
+-            };
++            let res = fetch_configured_ech(&q, &clients).await;
+             (q, res)
+         }));
+     }
+diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
+index 80e62c2..75d6310 100644
+--- a/crates/meow-config/src/lib.rs
++++ b/crates/meow-config/src/lib.rs
+@@ -3512,23 +3512,25 @@ fn build_proxy_layer(
+         placeholder_names,
+         effective_edges: effective_dialer_edges,
+         tailscale_nodes,
+-    } = insert_parsed_leaves_with_edges(
+-        &mut proxies,
+-        &mut static_proxy_names,
+-        raw_proxies,
+-        resolver,
+-        ipv6,
+-        strict,
+-        registry,
+-        &dialer_edges.by_index,
+-        &dialer_edges.tailscale_split_by_index,
+-        global_fp.as_deref(),
+-        dns_cell,
+-        direct_policy,
+-        cache_dir,
+-        candidate_ts_registry,
+-        allow_live_ts_reuse,
+-    )?;
++    } = ech_dns::with_static_dns(raw.dns.as_ref(), || {
++        insert_parsed_leaves_with_edges(
++            &mut proxies,
++            &mut static_proxy_names,
++            raw_proxies,
++            resolver,
++            ipv6,
++            strict,
++            registry,
++            &dialer_edges.by_index,
++            &dialer_edges.tailscale_split_by_index,
++            global_fp.as_deref(),
++            dns_cell,
++            direct_policy,
++            cache_dir,
++            candidate_ts_registry,
++            allow_live_ts_reuse,
++        )
++    })?;
+     // Re-check cycles on surviving edges (an earlier chained duplicate may survive a failed later one).
+     reject_dialer_leaf_cycles(&effective_dialer_edges)?;
+
+diff --git a/crates/meow-config/src/proxy_parser.rs b/crates/meow-config/src/proxy_parser.rs
+index 802ca57..be8f692 100644
+--- a/crates/meow-config/src/proxy_parser.rs
++++ b/crates/meow-config/src/proxy_parser.rs
+@@ -4190,7 +4190,7 @@ fn read_ech_request(
+     match ech_opts.get("config") {
+         None | Some(serde_json::Value::Null) => Ok(EchRequest {
+             required: true,
+-            config: None,
++            config: crate::ech_dns::deferred_ech(config),
+         }),
+         Some(value) => {
+             let Some(inline) = value.as_str() else {
+diff --git a/crates/meow-transport/src/tls.rs b/crates/meow-transport/src/tls.rs
+index b60afb9..6dcf04d 100644
+--- a/crates/meow-transport/src/tls.rs
++++ b/crates/meow-transport/src/tls.rs
+@@ -17,9 +17,22 @@ pub fn mozilla_roots() -> &'static [boring::x509::X509] {
+ pub use boring_backend::ensure_ech_config_list_usable;
+ use boring_backend::{BoringInner, LazyBoringInner};
+
++/// The embedding config layer supplies the DNS client without introducing
++/// a transport dependency on the resolver.
++#[async_trait]
++pub trait EchResolver: std::fmt::Debug + Send + Sync {
++    async fn resolve(&self) -> std::result::Result<Vec<u8>, String>;
++}
++
++/// Source of the ECH config list.
+ #[derive(Debug, Clone)]
+ pub enum EchOpts {
+     Config(Vec<u8>),
++    /// Share successful DNS lookups across concurrent dials of this node.
++    Dns {
++        resolver: std::sync::Arc<dyn EchResolver>,
++        cache: std::sync::Arc<tokio::sync::OnceCell<Vec<u8>>>,
++    },
+ }
+
+ pub const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+diff --git a/crates/meow-transport/src/tls/boring_backend.rs b/crates/meow-transport/src/tls/boring_backend.rs
+index c7d9801..e1d90de 100644
+--- a/crates/meow-transport/src/tls/boring_backend.rs
++++ b/crates/meow-transport/src/tls/boring_backend.rs
+@@ -786,7 +786,23 @@ impl BoringInner {
+             )));
+         }
+
+-        if let Some(EchOpts::Config(ech_bytes)) = &ech_snapshot {
++        // Never send a ClientHello on lookup or validation failure. OnceCell
++        // leaves cancelled and failed lookups retryable on the next dial.
++        let ech_bytes = match &ech_snapshot {
++            Some(EchOpts::Config(bytes)) => Some(bytes),
++            Some(EchOpts::Dns { resolver, cache }) => Some(
++                cache
++                    .get_or_try_init(|| async {
++                        let bytes = resolver.resolve().await.map_err(TransportError::Tls)?;
++                        ensure_ech_config_list_usable(&bytes)?;
++                        Ok(bytes)
++                    })
++                    .await
++                    .map_err(ConnectTypedError::Transport)?,
++            ),
++            None => None,
++        };
++        if let Some(ech_bytes) = ech_bytes {
+             cfg.set_ech_config_list(ech_bytes)
+                 .map_err(|e| TransportError::Config(format!("boring: set_ech_config_list: {e}")))
+                 .map_err(ConnectTypedError::Transport)?;

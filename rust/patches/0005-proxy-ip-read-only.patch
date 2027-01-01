@@ -1,5 +1,5 @@
 diff --git a/crates/meow-proxy/src/group/fallback.rs b/crates/meow-proxy/src/group/fallback.rs
-index f1606ab..2e7a336 100644
+index 8197da4..4e9870c 100644
 --- a/crates/meow-proxy/src/group/fallback.rs
 +++ b/crates/meow-proxy/src/group/fallback.rs
 @@ -189,7 +189,9 @@ impl FallbackGroup {
@@ -13,8 +13,53 @@ index f1606ab..2e7a336 100644
          }
          let mut fallback: Option<Arc<dyn Proxy>> = None;
          for p in &self.static_proxies {
+@@ -284,11 +286,21 @@ impl FallbackGroup {
+         last
+     }
+
++    fn reset_dead_cursor(&self) {
++        if !super::read_only_probe() && self.all_dead_cursor.load(Ordering::Relaxed) != 0 {
++            self.all_dead_cursor.store(0, Ordering::Relaxed);
++        }
++    }
++
+     /// Cold-path exploration when every member is marked dead: rotate across
+     /// members (preferring unblocked ones for a front-hop target when any
+     /// exist) instead of hammering `member[0]` on every dial.
+     fn pick_all_dead(&self, is_blocked: Option<&dyn Fn(&str) -> bool>) -> Option<Arc<dyn Proxy>> {
+-        let cursor = self.all_dead_cursor.fetch_add(1, Ordering::Relaxed);
++        let cursor = if super::read_only_probe() {
++            self.all_dead_cursor.load(Ordering::Relaxed)
++        } else {
++            self.all_dead_cursor.fetch_add(1, Ordering::Relaxed)
++        };
+         if let Some(is_blocked) = is_blocked {
+             if let Some(chosen) = self.nth_matching(cursor, &|p| !is_blocked(p.name())) {
+                 return Some(chosen);
+@@ -316,8 +328,8 @@ impl FallbackGroup {
+     ) -> Option<(Arc<dyn Proxy>, Option<ChainTarget>)> {
+         let pick = self.first_alive()?;
+         let all_dead = !pick.alive();
+-        if !all_dead && self.all_dead_cursor.load(Ordering::Relaxed) != 0 {
+-            self.all_dead_cursor.store(0, Ordering::Relaxed);
++        if !all_dead {
++            self.reset_dead_cursor();
+         }
+         let Some(target) = super::front_hop_target(&self.chain_health, metadata, dial) else {
+             if all_dead && dial {
+@@ -435,9 +447,7 @@ impl ProxyAdapter for FallbackGroup {
+             if !pick.alive() {
+                 return self.pick_all_dead(None).or(Some(pick));
+             }
+-            if self.all_dead_cursor.load(Ordering::Relaxed) != 0 {
+-                self.all_dead_cursor.store(0, Ordering::Relaxed);
+-            }
++            self.reset_dead_cursor();
+             Some(pick)
+         })
+         .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
 diff --git a/crates/meow-proxy/src/group/load_balance.rs b/crates/meow-proxy/src/group/load_balance.rs
-index 7b3a1a3..cdcc0bf 100644
+index 7ea490b..47f1b95 100644
 --- a/crates/meow-proxy/src/group/load_balance.rs
 +++ b/crates/meow-proxy/src/group/load_balance.rs
 @@ -245,7 +245,7 @@ impl LoadBalanceGroup {
@@ -27,11 +72,11 @@ index 7b3a1a3..cdcc0bf 100644
                  } else {
                      self.counter.load(Ordering::Relaxed)
 diff --git a/crates/meow-proxy/src/group/mod.rs b/crates/meow-proxy/src/group/mod.rs
-index ad8d9b8..5794f9d 100644
+index 796ba35..b9532ea 100644
 --- a/crates/meow-proxy/src/group/mod.rs
 +++ b/crates/meow-proxy/src/group/mod.rs
-@@ -17,6 +17,29 @@ use std::time::{Duration, Instant};
- use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+@@ -19,6 +19,29 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ use tokio::time::Instant;
  use tracing::{debug, info};
 
 +tokio::task_local! {
@@ -60,56 +105,21 @@ index ad8d9b8..5794f9d 100644
  /// Last real use of one lazy provider, shared across all its group views.
  /// The origin belongs to the provider so paused runtimes have independent clocks.
  #[doc(hidden)]
-@@ -124,7 +147,7 @@ impl UsageTracker {
-     /// probes or a background refresh would mark a lazy child as used and
-     /// keep its own probe loop awake forever without any real traffic.
-     pub(super) fn touch_user_traffic(&self, metadata: &Metadata, wake: &tokio::sync::Notify) {
--        if metadata.is_internal() {
-+        if metadata.is_internal() || read_only_probe() {
-             return;
-         }
-         self.touch();
-@@ -1017,6 +1040,7 @@ struct DialAttempt<'a> {
-     tracker: &'a DialFailureTracker,
-     member: &'a Arc<dyn Proxy>,
-     deadline: Option<tokio::time::Instant>,
-+    count_outcome: bool,
- }
-
- impl<'a> DialAttempt<'a> {
-@@ -1030,6 +1054,7 @@ impl<'a> DialAttempt<'a> {
-             tracker,
-             member,
-             deadline: meow_common::dial::dial_deadline(),
-+            count_outcome: !read_only_probe(),
-         }
-     }
-
-@@ -1056,6 +1081,9 @@ impl<'a> DialAttempt<'a> {
-             })
-             .await;
-         self.deadline = None;
-+        if !self.count_outcome {
-+            return result;
+@@ -1112,6 +1135,13 @@ impl<'a> DialAttempt<'a> {
+         dial: impl Future<Output = meow_common::Result<T>>,
+         observation: impl FnOnce(&T) -> Option<&OpenObservation>,
+     ) -> meow_common::Result<T> {
++        // A diagnostic must not register a deferred outcome or a cancellation failure.
++        if read_only_probe() {
++            return match self.deadline.take() {
++                Some(_) => meow_common::with_dial_timeout(self.member.name(), dial).await,
++                None => dial.await,
++            };
 +        }
-         settle_dial_attempt(
-             self.group_name,
-             self.tracker,
-@@ -1099,9 +1127,10 @@ fn settle_dial_attempt(
-
- impl Drop for DialAttempt<'_> {
-     fn drop(&mut self) {
--        if self
--            .deadline
--            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-+        if self.count_outcome
-+            && self
-+                .deadline
-+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-         {
-             let err = MeowError::Io(std::io::Error::new(
-                 std::io::ErrorKind::TimedOut,
-@@ -1124,7 +1153,7 @@ pub(super) fn front_hop_target(
+         // The member dial enclosing this one learns which member was taken.
+         let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(self.member))));
+         note_dial_pick(self.group_name, self.member);
+@@ -1272,7 +1302,7 @@ pub(super) fn front_hop_target(
      dial: bool,
  ) -> Option<ChainTarget> {
      let hop = crate::dialer::front_hop_for(metadata)?;
@@ -118,17 +128,16 @@ index ad8d9b8..5794f9d 100644
          if let Some(owner) = &hop.owner {
              health.note_owner(&hop.target, owner);
          }
-@@ -1246,7 +1275,7 @@ pub(super) fn watch_front_hop(
-     target: ChainTarget,
-     member: &Arc<dyn Proxy>,
- ) -> Box<dyn ProxyConn> {
--    if member.chain_health().is_some() {
-+    if read_only_probe() || member.chain_health().is_some() {
-         return conn;
+@@ -1369,6 +1399,7 @@ pub(super) async fn dial_group_member_tcp(
+     front_hop: Option<ChainTarget>,
+     metadata: &Metadata,
+ ) -> meow_common::Result<Box<dyn ProxyConn>> {
++    let front_hop = front_hop.filter(|_| !read_only_probe());
+     if let Some(target) = &front_hop {
+         note_front_hop_member(chain_health, target, proxy);
      }
-     let carrier = health.carrier(&target).as_deref() == Some(member.name());
 diff --git a/crates/meow-proxy/src/group/urltest.rs b/crates/meow-proxy/src/group/urltest.rs
-index 87dd8e3..a67ed7b 100644
+index b61f965..3aa60bc 100644
 --- a/crates/meow-proxy/src/group/urltest.rs
 +++ b/crates/meow-proxy/src/group/urltest.rs
 @@ -242,12 +242,16 @@ impl UrlTestGroup {
@@ -151,35 +160,40 @@ index 87dd8e3..a67ed7b 100644
          }
          current_proxy.or(best_proxy).or(first_any)
 diff --git a/crates/meow-proxy/src/reject.rs b/crates/meow-proxy/src/reject.rs
-index c07323f..b7e1831 100644
+index c07323f..0941e88 100644
 --- a/crates/meow-proxy/src/reject.rs
 +++ b/crates/meow-proxy/src/reject.rs
-@@ -130,6 +130,14 @@ impl ProxyAdapter for RejectAdapter {
+@@ -37,6 +37,18 @@ impl RejectAdapter {
+         Self::typed(AdapterType::PassRule)
+     }
+
++    fn check_probe(&self) -> Result<()> {
++        if crate::group::read_only_probe()
++            && matches!(
++                self.adapter_type,
++                AdapterType::Reject | AdapterType::RejectDrop
++            )
++        {
++            return Err(MeowError::Other(crate::group::PROBE_BLOCKED.into()));
++        }
++        Ok(())
++    }
++
+     fn typed(adapter_type: AdapterType) -> Self {
+         Self {
+             drop: false,
+@@ -130,6 +142,7 @@ impl ProxyAdapter for RejectAdapter {
      }
 
      async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-+        if crate::group::read_only_probe()
-+            && matches!(
-+                self.adapter_type,
-+                AdapterType::Reject | AdapterType::RejectDrop
-+            )
-+        {
-+            return Err(MeowError::Other(crate::group::PROBE_BLOCKED.into()));
-+        }
++        self.check_probe()?;
          if self.drop {
              // Sleep for a long time to simulate DROP behavior
              tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-@@ -138,5 +146,13 @@ impl ProxyAdapter for RejectAdapter {
+@@ -138,5 +151,6 @@ impl ProxyAdapter for RejectAdapter {
      }
 
      async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-+        if crate::group::read_only_probe()
-+            && matches!(
-+                self.adapter_type,
-+                AdapterType::Reject | AdapterType::RejectDrop
-+            )
-+        {
-+            return Err(MeowError::Other(crate::group::PROBE_BLOCKED.into()));
-+        }
++        self.check_probe()?;
          Ok(Box::new(RejectPacketConn))
      }

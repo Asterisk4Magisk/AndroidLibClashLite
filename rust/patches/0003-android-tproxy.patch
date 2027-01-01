@@ -198,7 +198,7 @@ index 0000000..544e0ed
 +    }
 +}
 diff --git a/crates/meow-config/src/lib.rs b/crates/meow-config/src/lib.rs
-index e2a7f5a..b4d85e4 100644
+index 128f531..80e62c2 100644
 --- a/crates/meow-config/src/lib.rs
 +++ b/crates/meow-config/src/lib.rs
 @@ -889,7 +889,7 @@ fn default_wg_udp_timeout() -> std::time::Duration {
@@ -210,16 +210,19 @@ index e2a7f5a..b4d85e4 100644
  }
 
  fn default_udp_timeout_secs() -> u64 {
-@@ -5442,7 +5442,7 @@ fn parse_listener_spec(
+@@ -5472,9 +5472,9 @@ fn parse_listener_spec(
                      raw_l.name
                  );
              }
 -            if transparent && !cfg!(target_os = "linux") {
 +            if transparent && !cfg!(any(target_os = "linux", target_os = "android")) {
                  anyhow::bail!(
-                     "listeners[{}]: `transparent: true` (TPROXY) is Linux-only",
+-                    "listeners[{}]: `transparent: true` (TPROXY) is Linux-only",
++                    "listeners[{}]: `transparent: true` (TPROXY) requires Linux or Android",
                      raw_l.name
-@@ -7948,7 +7948,7 @@ fn shorthand_tproxy_spec(sni: bool, linux_real_tproxy: bool) -> ListenerSpec {
+                 );
+             }
+@@ -7978,7 +7978,7 @@ fn shorthand_tproxy_spec(sni: bool, linux_real_tproxy: bool) -> ListenerSpec {
      ListenerSpec::TProxy {
          sni,
          firewall: !linux_real_tproxy,
@@ -228,7 +231,7 @@ index e2a7f5a..b4d85e4 100644
          udp_timeout: default_udp_timeout_secs(),
          transparent: linux_real_tproxy,
      }
-@@ -8094,12 +8094,14 @@ fn build_named_listeners(
+@@ -8124,12 +8124,14 @@ fn build_named_listeners(
          // owned by the deployer, bound like the other shorthands. Non-Linux
          // platforms keep the historical managed pf REDIRECT shorthand so
          // macOS behavior is unchanged.
@@ -246,10 +249,10 @@ index e2a7f5a..b4d85e4 100644
              } else {
                  "127.0.0.1"
 diff --git a/crates/meow-listener/src/lib.rs b/crates/meow-listener/src/lib.rs
-index cae04d0..2e31a2d 100644
+index 3a97d6f..56f0496 100644
 --- a/crates/meow-listener/src/lib.rs
 +++ b/crates/meow-listener/src/lib.rs
-@@ -66,7 +66,10 @@ pub(crate) mod udp_assoc;
+@@ -92,7 +92,10 @@ pub(crate) mod udp_assoc;
      feature = "listener-vless",
      feature = "listener-socks5",
      feature = "listener-shadowsocks",
@@ -262,7 +265,7 @@ index cae04d0..2e31a2d 100644
      feature = "listener-wireguard",
      feature = "listener-tailscale",
 diff --git a/crates/meow-listener/src/tproxy/mod.rs b/crates/meow-listener/src/tproxy/mod.rs
-index f56d0c9..92dd058 100644
+index 120ac77..cfcd0c1 100644
 --- a/crates/meow-listener/src/tproxy/mod.rs
 +++ b/crates/meow-listener/src/tproxy/mod.rs
 @@ -58,10 +58,10 @@ pub struct TProxyListener {
@@ -341,8 +344,8 @@ index f56d0c9..92dd058 100644
              udp_ingresses,
          });
          Ok(self)
-@@ -370,9 +370,9 @@ impl TProxyListener {
-         let _firewall = prepared.firewall;
+@@ -371,9 +371,9 @@ impl TProxyListener {
+         let _local_tcp_guard = crate::register_tcp_listener(&self.tunnel, &listener, bound_addr);
          let local_addrs = prepared.local_addrs;
 
 -        #[cfg(target_os = "linux")]
@@ -353,7 +356,7 @@ index f56d0c9..92dd058 100644
          if let Some(udp_ingresses) = prepared.udp_ingresses {
              let udp_tunnel = self.tunnel.clone();
              let udp_timeout = self.udp_timeout;
-@@ -639,7 +639,7 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
+@@ -640,7 +640,7 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
      };
      socket.set_reuseaddr(true)?;
      if transparent {
@@ -362,7 +365,7 @@ index f56d0c9..92dd058 100644
          {
              use std::os::unix::io::AsRawFd;
              let set_transparent = |level: libc::c_int, name: libc::c_int, label: &str| {
-@@ -665,12 +665,17 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
+@@ -666,15 +666,20 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
                  }
                  Ok(())
              };
@@ -381,8 +384,12 @@ index f56d0c9..92dd058 100644
 +        #[cfg(not(any(target_os = "linux", target_os = "android")))]
          return Err(std::io::Error::new(
              std::io::ErrorKind::Unsupported,
-             "transparent (TPROXY) tcp is Linux-only",
-@@ -850,6 +855,8 @@ async fn handle_tproxy_flow(
+-            "transparent (TPROXY) tcp is Linux-only",
++            "transparent (TPROXY) tcp requires Linux or Android",
+         ));
+     }
+     socket.bind(addr)?;
+@@ -851,6 +856,8 @@ async fn handle_tproxy_flow(
          local_origin,
          ..Default::default()
      };
@@ -391,7 +398,7 @@ index f56d0c9..92dd058 100644
      // The named listener's `proxy:`/`rule:` override stamps before the
      // sniff and the route scan (upstream Additions order).
      if let Some(ov) = &route_override {
-@@ -1158,7 +1165,7 @@ mod tests {
+@@ -1159,7 +1166,7 @@ mod tests {
      ///
      /// Also pins the startup-log disclosure ("external firewall management")
      /// that the Docker harness greps for (`tests/tproxy-docker/guest-init.sh`).
@@ -400,7 +407,7 @@ index f56d0c9..92dd058 100644
      #[test]
      fn run_on_external_firewall_accepts_without_setup() {
          #[derive(Clone)]
-@@ -1242,7 +1249,7 @@ mod tests {
+@@ -1243,7 +1250,7 @@ mod tests {
      /// `prepare(A)` then `run_on(socket bound to B)` must hard-error —
      /// the prepared firewall/UDP artifacts would otherwise silently
      /// target a port nothing accepts on (#641 review follow-up).
@@ -409,7 +416,7 @@ index f56d0c9..92dd058 100644
      #[test]
      fn run_on_rejects_prepared_addr_mismatch() {
          tokio::runtime::Builder::new_current_thread()
-@@ -1284,7 +1291,7 @@ mod tests {
+@@ -1285,7 +1292,7 @@ mod tests {
      /// The inverse contract on platforms without orig-dest recovery:
      /// `firewall: false` must not smuggle a dead listener up — `run_on`
      /// refuses before accepting (issue #563).
@@ -418,7 +425,7 @@ index f56d0c9..92dd058 100644
      #[tokio::test]
      async fn run_on_external_firewall_errors_on_unsupported_platform() {
          let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
-@@ -1319,7 +1326,7 @@ mod tests {
+@@ -1320,7 +1327,7 @@ mod tests {
      /// listener must fail at startup, never silently degrade to TCP-only.
      /// The positive path (transparent socket + flow dispatch) is exercised
      /// by the Docker suite, which requires a Linux container.
@@ -523,7 +530,7 @@ index 44b8ab2..0bfa422 100644
 
      fn never_matches(&self) -> bool {
 diff --git a/crates/meow-tunnel/src/tunnel.rs b/crates/meow-tunnel/src/tunnel.rs
-index 23f79bf..7925062 100644
+index d6d2e15..3a52438 100644
 --- a/crates/meow-tunnel/src/tunnel.rs
 +++ b/crates/meow-tunnel/src/tunnel.rs
 @@ -1357,5 +1357,14 @@ impl TunnelInner {

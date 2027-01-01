@@ -1,8 +1,8 @@
 diff --git a/crates/meow-config/src/ech_dns.rs b/crates/meow-config/src/ech_dns.rs
-index 85d84b3..e97395c 100644
+index fa25abe..ce344c0 100644
 --- a/crates/meow-config/src/ech_dns.rs
 +++ b/crates/meow-config/src/ech_dns.rs
-@@ -67,6 +67,9 @@ pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
+@@ -68,6 +68,9 @@ pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
  /// well-known public resolvers so ECH lookups still succeed in unconfigured
  /// environments.
  async fn system_nameservers() -> Vec<SocketAddr> {
@@ -13,14 +13,14 @@ index 85d84b3..e97395c 100644
      if out.is_empty() {
          // Fallback: well-known public resolvers.
 diff --git a/crates/meow-dns/src/cache.rs b/crates/meow-dns/src/cache.rs
-index 59cc505..70faf88 100644
+index 59cc505..87d6e04 100644
 --- a/crates/meow-dns/src/cache.rs
 +++ b/crates/meow-dns/src/cache.rs
 @@ -271,6 +271,7 @@ const SHARDS: usize = 16;
  const SHARD_MASK: usize = SHARDS - 1;
 
  pub struct DnsCache {
-+    network_generation: Mutex<usize>,
++    network_generation: Mutex<u64>,
      cache: [Mutex<LruCache<Arc<str>, CacheEntry>>; SHARDS],
      /// Reverse mapping: IP → domain (for DNS snooping / tproxy hostname recovery).
      /// Bounded per-shard LRU — entries past capacity are evicted in
@@ -30,7 +30,7 @@ index 59cc505..70faf88 100644
  impl DnsCache {
 +    fn refresh_network(&self) {
 +        let mut previous = self.network_generation.lock();
-+        let generation = crate::system::host_generation();
++        let generation = crate::system::generation();
 +        if *previous != generation {
 +            self.clear();
 +            *previous = generation;
@@ -39,7 +39,7 @@ index 59cc505..70faf88 100644
 +
      pub fn new(capacity: usize) -> Self {
          Self {
-+            network_generation: Mutex::new(crate::system::host_generation()),
++            network_generation: Mutex::new(crate::system::generation()),
              cache: std::array::from_fn(|_| Mutex::new(LruCache::unbounded())),
              reverse: std::array::from_fn(|_| Mutex::new(LruCache::unbounded())),
              fwd_shard_cap: per_shard_cap(capacity.max(SHARDS), 8),
@@ -60,20 +60,20 @@ index 59cc505..70faf88 100644
          let mut reverse = shard.lock();
          let now = Instant::now();
 diff --git a/crates/meow-dns/src/client.rs b/crates/meow-dns/src/client.rs
-index c1d046f..037cfe8 100644
+index 5a43493..c9f8a21 100644
 --- a/crates/meow-dns/src/client.rs
 +++ b/crates/meow-dns/src/client.rs
-@@ -2376,10 +2376,18 @@ impl DnsClient {
+@@ -2380,10 +2380,18 @@ impl DnsClient {
                      "system nameservers use the system network and cannot be proxied",
                  ));
              }
-+            let generation = crate::system::host_generation();
++            let generation = crate::system::generation();
              let servers = crate::system::nameservers().await;
              let deadline = active_query_deadline()
                  .or_else(|| tokio::time::Instant::now().checked_add(self.timeout));
 -            return exchange_system(&servers, wire, expected, deadline, self.timeout).await;
 +            let result = exchange_system(&servers, wire, expected, deadline, self.timeout).await;
-+            if generation != crate::system::host_generation() {
++            if generation != crate::system::generation() {
 +                return Err(ClientError::Io(io::Error::new(
 +                    io::ErrorKind::Interrupted,
 +                    "system DNS changed",
@@ -84,10 +84,10 @@ index c1d046f..037cfe8 100644
          #[cfg(feature = "tailscale")]
          if let Transport::Tailscale { node } = &self.transport {
 diff --git a/crates/meow-dns/src/lib.rs b/crates/meow-dns/src/lib.rs
-index bef1445..c9513b0 100644
+index efd6571..312c6bc 100644
 --- a/crates/meow-dns/src/lib.rs
 +++ b/crates/meow-dns/src/lib.rs
-@@ -46,6 +46,8 @@ pub use server::{
+@@ -47,6 +47,8 @@ pub use server::{
  pub use system::{
      parse_nameserver_token as parse_system_nameserver_token, resolv_conf_nameservers,
  };
@@ -98,10 +98,10 @@ index bef1445..c9513b0 100644
  pub use system_hosts::SystemHosts;
  pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};
 diff --git a/crates/meow-dns/src/resolver.rs b/crates/meow-dns/src/resolver.rs
-index 2420be4..9eda827 100644
+index c6c914c..3c54f1d 100644
 --- a/crates/meow-dns/src/resolver.rs
 +++ b/crates/meow-dns/src/resolver.rs
-@@ -674,6 +674,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
+@@ -686,6 +686,9 @@ fn clamp_ttl(raw: Duration) -> Duration {
  /// fall back to well-known public resolvers so bootstrap still succeeds in an
  /// unconfigured environment. This mirrors mihomo's behaviour.
  async fn system_nameservers() -> Vec<SocketAddr> {
@@ -112,52 +112,18 @@ index 2420be4..9eda827 100644
      if out.is_empty() {
          // Fallback: well-known public resolvers.
 diff --git a/crates/meow-dns/src/system.rs b/crates/meow-dns/src/system.rs
-index 60a9758..800d8b9 100644
+index 9b21f2a..12a0f9c 100644
 --- a/crates/meow-dns/src/system.rs
 +++ b/crates/meow-dns/src/system.rs
-@@ -1,7 +1,10 @@
- use std::net::{IpAddr, SocketAddr, SocketAddrV6};
- #[cfg(unix)]
- use std::path::Path;
--use std::sync::Arc;
-+use std::sync::{
-+    atomic::{AtomicUsize, Ordering},
-+    Arc,
-+};
- use std::time::{Duration, Instant};
-
- use parking_lot::RwLock;
-@@ -41,6 +44,7 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
- const TUN_GUARD_BACKUP: &str = "/etc/resolv.conf.meow-backup";
-
- static HOST: RwLock<Option<ServerList>> = RwLock::new(None);
-+static HOST_GENERATION: AtomicUsize = AtomicUsize::new(0);
- static TUN_GUARD_EXCLUSIONS: RwLock<(u64, Vec<IpAddr>)> = RwLock::new((0, Vec::new()));
- static PLATFORM: tokio::sync::Mutex<Option<PlatformCacheEntry>> =
-     tokio::sync::Mutex::const_new(None);
-@@ -62,11 +66,21 @@ impl Drop for RestoreHostServers {
- ///
- /// `None` (the default) uses platform discovery. An explicit empty list
- /// disables discovery and makes `system` unavailable. Existing exchanges
--/// retain their server-list snapshot. Embedders that retain a resolver can
--/// clear its answer cache at the same network-change boundary, or publish a
--/// fresh resolver so exchanges from the old network cannot refill the cache.
-+/// retain their server-list snapshot, but exchanges overlapping an update
-+/// discard their result. The resolver invalidates cached DNS answers on access.
- pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
--    *HOST.write() = servers.map(Arc::from);
-+    let mut host = HOST.write();
-+    *host = servers.map(Arc::from);
-+    HOST_GENERATION.fetch_add(1, Ordering::AcqRel);
-+}
-+
-+/// Return the embedder's current snapshot, including an explicit empty list.
-+pub fn system_nameserver_override() -> Option<Arc<[SocketAddr]>> {
-+    HOST.read().clone()
-+}
-+
-+pub(crate) fn host_generation() -> usize {
-+    HOST_GENERATION.load(Ordering::Acquire)
+@@ -105,6 +105,11 @@ pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
+     }
  }
 
++/// Preserve the distinction between platform discovery and an explicitly empty list.
++pub fn system_nameserver_override() -> Option<Arc<[SocketAddr]>> {
++    HOST.read().servers.clone()
++}
++
  pub(crate) fn has_explicit_system_nameservers() -> bool {
+     HOST.read().servers.is_some()
+ }
